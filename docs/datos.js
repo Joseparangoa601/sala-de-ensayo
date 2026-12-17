@@ -4,7 +4,7 @@
 (() => {
 "use strict";
 const F = window.FSRS;
-const sched = F.fsrs(F.generatorParameters({ request_retention: 0.9, maximum_interval: 365, enable_fuzz: true }));
+const sched = F.fsrs(F.generatorParameters({ request_retention: 0.9, maximum_interval: 365, enable_fuzz: true, enable_short_term: false }));   // sin pasos en minutos: lo que repasas hoy vuelve otro día
 const K = { cards: "sala:tarjetas", queue: "sala:cola", syncedAt: "sala:sincronizado", owner: "sala:dueno" };
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
 const save = (k, v) => {
@@ -41,6 +41,21 @@ function fromFsrs(c) {
     learning_steps: c.learning_steps || 0, reps: c.reps, lapses: c.lapses, state: c.state,
     last_review: c.last_review ? new Date(c.last_review).toISOString() : null,
   };
+}
+// FSRS agenda 24 horas exactas: una frase fallada a las 8 p. m. no estaría lista a las 7 p. m. del día siguiente.
+// Lo repasado en un día anterior toca desde que empieza su día.
+function toca(c, now = new Date()) {
+  const due = new Date(c.due);
+  if (due <= now) return true;
+  if (!(c.scheduled_days >= 1) || !c.last_review) return false;
+  const hoy = new Date(now), manana = new Date(now); hoy.setHours(0, 0, 0, 0); manana.setHours(24, 0, 0, 0);
+  return new Date(c.last_review) < hoy && due < manana;
+}
+// Si se repasa unas horas antes de su hora, cuenta como repasada a tiempo: FSRS mide días completos y, si no, no la espaciaría
+function paraAgendar(card, at) {
+  const f = toFsrs(card), antes = f.due - at;
+  if (antes > 0 && toca(card, at)) f.last_review = new Date(f.last_review - antes);
+  return f;
 }
 const norm = (s) => String(s || "").toLowerCase().replace(/[‘’]/g, "'").replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim();
 
@@ -120,10 +135,11 @@ const Datos = {
   // Lo pendiente de hoy: todos los repasos que tocan y, como máximo, NUEVAS_DIA frases nuevas (las que nunca se repasaron).
   // Así el cuaderno nunca amanece con una montaña: las nuevas que sobran esperan al día siguiente.
   due(now = new Date()) {
-    const toca = cards.filter((c) => !c.archivada && new Date(c.due) <= now).sort((a, b) => new Date(a.due) - new Date(b.due));
+    const listas = cards.filter((c) => !c.archivada && toca(c, now)).sort((a, b) => new Date(a.due) - new Date(b.due));
     let cupo = Math.max(0, NUEVAS_DIA - nuevasHoy());
-    return toca.filter((c) => (c.reps || 0) > 0 || cupo-- > 0);
+    return listas.filter((c) => (c.reps || 0) > 0 || cupo-- > 0);
   },
+  toca,
   nuevasPendientes: () => cards.filter((c) => !c.archivada && !(c.reps > 0)).length,
 
   // Guarda una corrección de la conversación como tarjeta (sin duplicar la misma forma correcta)
@@ -134,7 +150,8 @@ const Datos = {
     const now = new Date();
     const row = {
       id: uuid(), origen: correcta ? "correccion" : "natural", escena: escena || null, dijiste: dijiste || null,   // sin corrección: estaba bien, solo hay forma más natural
-      correcta: target, nativo: correcta && nativo && norm(nativo) !== norm(target) ? nativo : null,   // si es la misma frase, «Nativo» salía repetido tip: tip || null, contexto: contexto || null, leccion_id,
+      correcta: target, nativo: correcta && nativo && norm(nativo) !== norm(target) ? nativo : null,   // si es la misma frase, «Nativo» salía repetido
+      tip: tip || null, contexto: contexto || null, leccion_id,
       ...fromFsrs(F.createEmptyCard(now)), archivada: false, creado: now.toISOString(),
     };
     cards.push(row);
@@ -149,7 +166,7 @@ const Datos = {
     const now = new Date();
     // El azar de FSRS depende del momento: se usa el del preview para que coincida con lo que decía el botón
     const at = previewAt?.id === card.id && now - previewAt.now < 600_000 ? previewAt.now : now;
-    const res = sched.next(toFsrs(card), at, rating);
+    const res = sched.next(paraAgendar(card, at), at, rating);
     const patch = fromFsrs(res.card);
     Object.assign(card, patch);
     enqueue({ op: "update", table: "tarjetas", id: card.id, patch });
@@ -162,7 +179,7 @@ const Datos = {
     const now = new Date();
     previewAt = { id: card.id, now };
     const out = {};
-    const all = sched.repeat(toFsrs(card), now);
+    const all = sched.repeat(paraAgendar(card, now), now);
     for (const r of [1, 2, 3, 4]) out[r] = all[r].card.due;
     return out;
   },

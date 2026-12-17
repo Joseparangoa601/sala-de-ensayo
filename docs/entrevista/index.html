@@ -17,9 +17,9 @@
 <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Sala de Ensayo: ensaya tu entrevista en inglés antes de que cuente.">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&display=swap">
+<link rel="preload" href="/fuentes/anton.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+  @font-face{font-family:"Anton";src:url("/fuentes/anton.woff2") format("woff2");font-display:swap;font-weight:400}
   :root{--bg:#F4F6F6;--surface:#fff;--ink:#141414;--muted:#54595f;--line:#E1E7E7;--accent:#08748A;--accent-ink:#fff;--action:#F2801A;--action-ink:#141414;--warm:#0FB0D2;--ok:#2f7a4f;--bad:#C6413A;--soft:#E3F5FA}
   @media (prefers-color-scheme:dark){:root{--bg:#0E1216;--surface:#181D22;--ink:#EFF3F3;--muted:#a2adb0;--line:#243036;--accent:#0FB0D2;--accent-ink:#0E1216;--action:#F2801A;--action-ink:#141414;--warm:#0FB0D2;--ok:#6cc08f;--bad:#e07a70;--soft:#16303A}}
   *{box-sizing:border-box}
@@ -103,7 +103,11 @@
   .probar-cta{text-decoration:none;margin:0 0 12px}
   .hero a.probar-cta{color:var(--action-ink)}
   .cta.sec{background:transparent;border:2px solid var(--action);color:inherit}
-  .probar{display:inline-block;margin:.9em 0 0;font-weight:700;text-decoration:underline;text-underline-offset:3px}
+  /* La prueba gratis: botón secundario completo, no un enlace suelto */
+  .probar{display:block;width:100%;min-height:48px;margin:10px 0 0;padding:9px 16px;border:1px solid #7fd8ec;border-radius:14px;font-weight:700;line-height:1.25;text-align:center;text-decoration:none}
+  .probar small{display:block;font-weight:400;font-size:.85rem;color:#d3dadc}
+  /* Teléfonos bajos: el aviso de cookies no debe tapar la prueba */
+  @media (max-width:620px) and (max-height:720px){.hero header{padding-top:16px}.hero h1{font-size:1.95rem;line-height:1.08;margin:.3em 0 .25em}.hero .lead{font-size:.95rem;line-height:1.42;margin:0 0 .8em}}
   .hero .lead{color:#d3dadc}.hero .note{color:#b8c2c5}.hero a{color:#7fd8ec}
   .hero-fondo{position:absolute;inset:0;z-index:-1;background:#0E1216}
   .hero-fondo img,.hero-fondo video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 30%}
@@ -144,7 +148,7 @@
     <h1>El día de tu entrevista en inglés no será la primera vez que la das.</h1>
     <p class="lead">Llegas con 5 historias tuyas, practicadas en voz alta muchas veces, y con un puntaje de 0 a 100 en cada respuesta que te dice cuáles ya convencen. Todo sale de lo que de verdad hiciste: si falta un dato, la app te lo pide y no inventa logros que luego tengas que defender.</p>
     <button class="cta" data-cta="hero" data-reg="Empieza hoy · USD 27&lt;small&gt;30 días de ensayo con voz · garantía de 7 días&lt;/small&gt;">Black Friday: USD 15 <s>USD 27</s><small>Hasta el 27 de noviembre · 30 días de ensayo con voz · garantía de 7 días</small></button>
-    <a class="probar" href="/?prueba">O pruébala ya, gratis y sin registrarte: una entrevista de 5 respuestas →</a>
+    <a class="probar" href="/?prueba">Pruébala gratis, sin registrarte<small>Una entrevista de 5 respuestas</small></a>
     <p class="note"><span data-reg="Pago único en Hotmart. Te llega el acceso a tu correo en minutos.">Precio regular USD 27. Black Friday hasta el 27 de noviembre (<b class="bf-queda">quedan pocos días</b>). Pago único en Hotmart; el acceso te llega al correo en minutos.</span> <a href="#dentro">Ver la app por dentro ↓</a></p>
   </header>
 </div>
@@ -265,7 +269,7 @@
       <p>Y en la práctica de pronunciación repites una frase y ves en colores qué palabras se entendieron y cuáles no, con un puntaje de fluidez.</p></div>
   </div>
 
-  <h3 style="margin-top:1.6em">El modo entrevista</h3>
+  <h3 style="margin-top:1.6em">Prepara tu entrevista, paso a paso</h3>
   <div class="card">
     <ul class="feat">
       <li><b>Corrección de cómo te vendes</b><span>Además del inglés, cada respuesta se revisa por su fuerza: marca los adjetivos que cualquiera dice y te pide la prueba concreta.</span></li>
@@ -338,7 +342,7 @@
   <details><summary>¿Y si uso las 15 conversaciones antes del día 30?</summary><p>Se detienen las conversaciones con los personajes y el simulacro, pero lo demás sigue hasta el día 30: el repaso de tus errores con voz, las lecciones, los videos, el test de nivel, la práctica de tus historias y la medición de tu avance. Si quieres más conversaciones, compras otro pase y se suman 15 conversaciones y 30 días.</p></details>
   <details><summary>¿Qué pasa al terminar los 30 días?</summary><p>Tu pase termina y la práctica se detiene. No te cobramos nada más: es un pago único, sin renovación automática. Tu cuenta y tu historial no se borran. La app te avisa 3 días antes y cuando te quedan 2 conversaciones; si quieres seguir, compras otro pase y se suman 30 días y 15 conversaciones a lo que te queda.</p></details>
   <details><summary>¿Qué más puedo hacer, además de ensayar la entrevista?</summary><p>Aprender con cualquier video de YouTube en inglés (pegas el enlace y la app arma una lección), repasar tus propios errores en tu cuaderno, medir tu nivel con el test, crear tus propias escenas de conversación y medir tu avance del día 1 al día 30.</p></details>
-  <details><summary>¿Sirve para trabajos remotos o en otro país?</summary><p>Sí. Con el modo entrevista pegas la oferta de cualquier cargo, presencial o remoto, de cualquier sector.</p></details>
+  <details><summary>¿Sirve para trabajos remotos o en otro país?</summary><p>Sí. En «Prepara tu entrevista» pegas la oferta de cualquier cargo, presencial o remoto, de cualquier sector.</p></details>
   <details><summary>¿Qué hacen con mi voz?</summary><p>El audio se procesa para transcribirlo y evaluar la pronunciación, y no se guarda. Solo se guardan el texto y los puntajes de tu práctica.</p></details>
   <details><summary>¿Cómo pongo el ícono en la pantalla de inicio?</summary><p>Así abres Sala de Ensayo como una app, sin entrar al navegador cada vez. Solo se hace una vez, con la página de la app abierta en tu celular.</p><p><b>En iPhone:</b> ábrela en Safari, toca el botón Compartir (el cuadrado con la flecha hacia arriba), elige «Agregar a inicio» y confirma con «Agregar».</p><p><b>En Android:</b> ábrela en Chrome, toca el menú de los tres puntos y elige «Instalar app» o «Agregar a la pantalla principal».</p></details>
   <details><summary>¿Y si ya tengo profesor?</summary><p>Mejor. Usa la app para ensayar todos los días lo que ves en clase; llegas a la clase con preguntas concretas.</p></details>

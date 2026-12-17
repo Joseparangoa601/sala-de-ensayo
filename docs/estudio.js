@@ -32,14 +32,22 @@ function screen(title, sub, back, label) {
   $("#studyTitle").textContent = title;
   $("#studySub").textContent = sub || "";
   onBack = back || null;
-  $("#studyBack").textContent = label || (back && back !== home ? "‹ Lecciones" : "‹ Inicio");
+  $("#studyBack").textContent = label || (back && back !== home ? "‹ Lecciones" : "‹ Volver");
   Sala.show("study");
   $("#studyWrap").scrollTop = 0;
+  const t = $("#studyTitle"); t.tabIndex = -1; t.focus({ preventScroll: true });   // el lector de pantalla anuncia la pantalla nueva por su título
 }
 function body(html) { $("#studyBody").innerHTML = html; }
 function home() { leave(); Sala.backHome(); }
+// Al salir de una pantalla hacia las pestañas: una línea de confirmación arriba de la pestaña a la vista
+function avisoInicio(msg) {
+  document.getElementById("avisoInicio")?.remove();
+  const p = document.createElement("div"); p.id = "avisoInicio"; p.className = "notice"; p.dataset.kind = "info"; p.setAttribute("role", "status"); p.style.margin = "0";
+  document.querySelector(".tabpanel:not([hidden]) > *").after(p); p.textContent = msg; $("#homeBody").scrollTop = 0;
+  setTimeout(() => p.remove(), 12000);
+}
 function on(id, fn) { const el = document.getElementById(id); if (el) el.onclick = fn; return el; }
-function err(msg) { window.Fallos?.aviso(msg); return `<div class="notice" data-kind="warn">${esc(msg)}</div>`; }
+function err(msg) { window.Fallos?.aviso(msg); return `<div class="notice" data-kind="warn" role="alert">${esc(msg)}</div>`; }
 // Inglés con la voz de Azure: prepara la voz antes de hablar y reactiva el audio dentro del toque (iOS lo suspende al salir de la app)
 function sayEN(text, opts) { const g = screenGen; return Sala.ensureVoice().catch(() => {}).then(() => { if (g === screenGen) return Sala.speakEN(text, opts); }).catch(() => {}); }
 // Evita que la pantalla se apague mientras se responde en voz alta; devuelve cómo soltarla
@@ -63,7 +71,7 @@ function closeRec() {
   try { r.stopContinuousRecognitionAsync(() => r.close(), () => r.close()); } catch {}
 }
 // reference: texto de referencia (shadowing) o null (habla libre). Devuelve {promise, stop}.
-function recognize({ reference = null, maxMs = 75000, onPartial = () => {}, autoEnd = false, grabar = false } = {}) {
+function recognize({ reference = null, maxMs = 75000, onPartial = () => {}, onListo = () => {}, autoEnd = false, grabar = false } = {}) {
   let resolveFn; const promise = new Promise((r) => (resolveFn = r));
   const segs = []; let done = false, idle = null, cap = null, heardAny = false, own = null, fallo = null;
   let micro = null, grab = null, trozos = [];
@@ -74,7 +82,10 @@ function recognize({ reference = null, maxMs = 75000, onPartial = () => {}, auto
     clearTimeout(idle); clearTimeout(cap);
     if (own && rec === own) closeRec();   // solo el propio: nunca detener una grabación más nueva
     const out = summarize(segs);
-    if (fallo) out.error = Sala.limiteMsg(fallo) || null;   // pase vencido o tope del día: se dice eso, no «revisa el micrófono»
+    if (fallo) {   // pase vencido o tope del día: se dice eso, no «revisa el micrófono»
+      const tope = Sala.limiteMsg(fallo);
+      out.limite = !!tope; out.error = tope || "No pude usar la voz. Revisa tu internet y el permiso del micrófono.";
+    }
     if (!grab) { micro?.getTracks().forEach((t) => t.stop()); resolveFn(out); return; }
     const g = grab; grab = null;
     let listo = false;
@@ -92,6 +103,7 @@ function recognize({ reference = null, maxMs = 75000, onPartial = () => {}, auto
     try { await Sala.ensureVoice(); } catch (e) { fallo = e; finish(); return; }
     if (done) return;                                  // ya se detuvo: no abrir el micrófono
     if (rg !== recGen) { finish(); return; }           // se salió de la pantalla o del paso durante la espera
+    Sala.soltarMic?.();                                // el del repaso o la conversación puede seguir abierto: dos a la vez silencian uno en iPhone
     const az = Sala.azure();
     const cfg = SDK.SpeechConfig.fromAuthorizationToken(az.token, az.region);
     cfg.speechRecognitionLanguage = "en-US";
@@ -124,9 +136,9 @@ function recognize({ reference = null, maxMs = 75000, onPartial = () => {}, auto
       armIdle();
       if (autoEnd && reference && segs.reduce((n, s) => n + s.words.filter((w) => w.error !== "Omission").length, 0) >= refWords * 0.8) finish();
     };
-    r.canceled = () => finish();
+    r.canceled = (_s, e) => { if (e.reason === SDK.CancellationReason.Error) fallo = fallo || { code: "microfono" }; finish(); };
     r.sessionStopped = () => finish();
-    r.startContinuousRecognitionAsync(() => {}, () => finish());
+    r.startContinuousRecognitionAsync(() => onListo(), () => { fallo = fallo || { code: "microfono" }; finish(); });
     cap = setTimeout(finish, maxMs);
   })();
   return { promise, stop: () => { if (own && rec === own) { const r = own; try { r.stopContinuousRecognitionAsync(() => setTimeout(finish, 300), finish); } catch { finish(); } } else finish(); } };
@@ -324,13 +336,22 @@ const ORAL = [
 ];
 
 let T = null;
+/* El test a medias se guarda en este teléfono 24 horas: una llamada o un cierre de la app no borra lo respondido */
+const TEST_GUARDA = 24 * 3600e3;
+function testGuardado() {
+  const g = store().get("testEnCurso", null);
+  return g && Date.now() - g.guardado < TEST_GUARDA && (g.resp.length || g.oral.some((o) => o?.texto)) ? g : null;
+}
+function guardarTest() { store().set("testEnCurso", { id: T.id, inicio: T.inicio, resp: T.resp, oral: T.oral, onlyOral: T.onlyOral, parte1: !!T.receptivo, guardado: Date.now() }); }
+const seguirTxt = (g) => `Seguir donde ibas · ${g.parte1 || g.onlyOral ? "parte oral" : `pregunta ${g.resp.length + 1}`}`;
 // Confirmación dentro de la página: el cuadro del sistema (confirm) congela la pestaña en algunos navegadores
 const testBack = () => {
+  if (!testGuardado()) { home(); return; }
   let bar = document.getElementById("salirTest");
   if (!bar) {
     bar = document.createElement("div");
     bar.id = "salirTest"; bar.className = "notice"; bar.dataset.kind = "warn";
-    bar.innerHTML = `<b>¿Salir del test?</b> Se pierden las respuestas que llevas.<div class="row" style="margin-top:8px;gap:8px;display:flex;flex-wrap:wrap"><button class="primary" id="stSi">Salir</button><button class="ghost" id="stNo">Seguir con el test</button></div>`;
+    bar.innerHTML = `<b>¿Dejar el test para después?</b> Lo que llevas queda guardado 24 horas en este teléfono.<div class="row" style="margin-top:8px;gap:8px;display:flex;flex-wrap:wrap"><button class="primary" id="stNo">Seguir con el test</button><button class="ghost" id="stSi">Salir</button></div>`;
     $("#studyBody").prepend(bar);
     on("stSi", () => { bar.remove(); home(); });
     on("stNo", () => bar.remove());
@@ -344,8 +365,9 @@ async function bank() {
 }
 function testIntro() {
   screen("Test de nivel", "A1 a C2 · unos 15 minutos", home);
-  const last = store().get("lastTest", null);
+  const last = store().get("lastTest", null), g = testGuardado();
   body(`
+    ${g ? `<button class="primary wide" id="tSeguir">${seguirTxt(g)}</button>` : ""}
     <p>Son dos partes. La primera se adapta a tus respuestas: si aciertas, sube la dificultad; si fallas, baja.</p>
     <ol class="steps-list">
       <li><b>Entender</b> · unas ${MAX_ITEMS} preguntas de vocabulario, gramática y escucha (oyes audios cortos).</li>
@@ -353,21 +375,28 @@ function testIntro() {
     </ol>
     <p class="muted small">Responde sin diccionario. Si no sabes, toca «No lo sé»: adivinar distorsiona el resultado. El resultado es una estimación; para calibrarla compárala con el EF SET (gratuito).</p>
     ${last ? `<p class="muted small">Último test: <b>${esc(last.nivel)}</b> (${new Date(last.fecha).toLocaleDateString("es-CO")}).</p>` : ""}
-    <button class="primary wide" id="tStart">Empezar</button>
+    <button class="${g ? "ghost" : "primary"} wide" id="tStart">${g ? "Empezar de nuevo" : "Empezar"}</button>
     <button class="ghost wide" id="tOnlyOral">Solo la parte oral</button>`);
+  on("tSeguir", () => startTest(g.onlyOral, g));
   on("tStart", () => startTest(false));
   on("tOnlyOral", () => startTest(true));
 }
-async function startTest(onlyOral) {
+// previo: test a medias de las últimas 24 horas (testGuardado)
+async function startTest(onlyOral, previo = null) {
   Sala.ensureVoice().catch(() => {});                  // desbloquea el audio dentro del toque
   body(`<p class="muted">Cargando preguntas…</p>`);
   let items;
   const g = screenGen;
-  try { items = await bank(); } catch { if (g === screenGen) body(err("No pude cargar el banco de preguntas. Revisa tu conexión.")); return; }
+  try { items = await bank(); } catch { if (g === screenGen) { body(err("No pude cargar el banco de preguntas. Revisa tu conexión.") + `<button class="primary wide" id="tOtra">Intentar otra vez</button>`); on("tOtra", () => startTest(onlyOral, previo)); } return; }
   if (g !== screenGen) return;
   T = { bank: items, id: Datos.uuid(), inicio: new Date().toISOString(), post: prior(), used: new Set(), resp: [], n: 0, cur: null, plays: 0, oral: [], onlyOral };
   onBack = testBack;
-  if (onlyOral) return oralStep(0);
+  if (previo) {
+    Object.assign(T, { id: previo.id, inicio: previo.inicio, resp: previo.resp, n: previo.resp.length, oral: previo.oral,
+      used: new Set(previo.resp.map((r) => r.id)), post: previo.resp.reduce((p, r) => updatePost(p, LB[r.nivel], r.ok), prior()) });
+    if (previo.parte1) return receptiveDone();
+  }
+  if (onlyOral) return oralStep(oralPendiente());
   nextItem();
 }
 function pickItem() {
@@ -411,6 +440,7 @@ function answer(i) {
   T.post = updatePost(T.post, LB[it.nivel], ok);
   T.resp.push({ id: it.id, tipo: it.tipo, nivel: it.nivel, ok, elegida: i, ms: Date.now() - T.shownAt });
   T.n++;
+  guardarTest();
   nextItem();
 }
 function skillTheta(tipo) {
@@ -419,16 +449,20 @@ function skillTheta(tipo) {
   const e = eap(post);
   return { ...e, nivel: levelOf(e.theta), n: T.resp.filter((r) => r.tipo === tipo).length };
 }
+// Primera pregunta oral sin responder; si ya están las tres, queda solo la evaluación
+const oralPendiente = () => { const k = ORAL.findIndex((_, i) => !T.oral[i]?.texto); return k < 0 ? ORAL.length : k; };
 function receptiveDone() {
   const e = eap(T.post);
   T.receptivo = { theta: e.theta, sd: e.sd, nivel: levelOf(e.theta), rango: `${levelOf(e.theta - e.sd)}–${levelOf(e.theta + e.sd)}`,
     por_destreza: { vocab: skillTheta("vocab"), gramatica: skillTheta("gramatica"), escucha: skillTheta("escucha") }, respuestas: T.resp };
+  guardarTest();
+  const k = oralPendiente();
   $("#studySub").textContent = "Parte 2 · hablar";
   body(`<p><b>Parte 1 lista.</b> Ahora vas a hablar. Escucharás cada pregunta; responde con calma, como en una conversación.</p>
     <p class="muted small">Necesito el micrófono. La app no guarda el audio: solo el texto reconocido y las métricas.</p>
-    <button class="primary wide" id="tOral">Ir a la parte oral</button>
-    <button class="ghost wide" id="tSkipOral">Saltar la parte oral (resultado menos fiable)</button>`);
-  on("tOral", () => oralStep(0));
+    <button class="primary wide" id="tOral">${k === 0 ? "Ir a la parte oral" : k < ORAL.length ? `Seguir con la pregunta ${k + 1} de ${ORAL.length}` : "Ver resultado"}</button>
+    ${k === 0 ? `<button class="ghost wide" id="tSkipOral">Saltar la parte oral (resultado menos fiable)</button>` : ""}`);
+  on("tOral", () => oralStep(k));
   on("tSkipOral", () => finishTest());
 }
 function oralStep(k) {
@@ -456,15 +490,28 @@ function oralListen(k) {
     <button class="primary wide" id="oStop">Terminé</button>`);
   const tick = setInterval(() => { const el = $("#oTimer"); if (el) el.textContent = mmss((Date.now() - t0) / 1000); }, 500);
   cleanups.push(() => clearInterval(tick));
-  const h = recognize({ maxMs: 90000, onPartial: (t) => { const el = $("#oLive"); if (el) el.textContent = t; } });
+  let visto = "";
+  const h = recognize({ maxMs: 90000, onPartial: (t) => { visto = t; const el = $("#oLive"); if (el) el.textContent = t; } });
   on("oStop", () => { $("#oStop").disabled = true; $("#oStop").textContent = "Procesando…"; h.stop(); });
   h.promise.then((r) => {
     clearInterval(tick); wake();
     if (g !== screenGen) return;
+    if (r.error && visto.length > r.text.length) { r.text = visto; r.nPalabras = (visto.match(/[A-Za-z0-9']+/g) || []).length; }   // se cortó antes de confirmar el final que ya se veía
+    if (!r.text) {   // no se oyó nada: no es una respuesta de 0 palabras. Aquí no se ofrece escribir: este paso mide el habla
+      const con = T.oral.some((o) => o?.texto);
+      body(err(r.error || "No te escuché. Acerca el teléfono y habla después de tocar Responder.") + `
+        ${r.limite ? "" : `<button class="primary wide" id="oAgain">Intentar otra vez</button>`}
+        <button class="${r.limite ? "primary" : "ghost"} wide" id="oSin">${con ? "Terminar con lo que respondí" : T.receptivo ? "Terminar sin la parte oral" : "Volver"}</button>`);
+      on("oAgain", () => oralStep(k));
+      on("oSin", () => (con ? finishTest() : T.receptivo ? finishTest(true) : testIntro()));
+      return;
+    }
     T.oral[k] = { tipo: ORAL[k].tipo, nivel: ORAL[k].nivel, consigna: ORAL[k].consigna, texto: r.text, segundos: r.segundos, palabras: r.nPalabras, ppm: r.ppm,
       azure: { exactitud: r.exactitud, fluidez: r.fluidez, prosodia: r.prosodia } };
+    guardarTest();
     body(`<div class="rc-meta">Pregunta ${k + 1} · lo que entendí</div>
-      <div class="rc-ctx"><span>${esc(r.text || r.error || "(no reconocí voz)")}</span></div>
+      ${r.error ? err(r.limite ? r.error : "La grabación se cortó. Sigue con lo que alcanzó a quedar o repite la respuesta.") : ""}
+      <div class="rc-ctx"><span>${esc(r.text)}</span></div>
       <p class="muted small">${r.nPalabras} ${r.nPalabras === 1 ? "palabra" : "palabras"} · ${r.segundos} s de habla${r.ppm ? ` · ${r.ppm} palabras/min` : ""}</p>
       <div class="rc-actions"><button class="ghost" id="oAgain">Repetir</button><button class="primary big" id="oNext">${k + 1 < ORAL.length ? "Siguiente" : "Ver resultado"}</button></div>`);
     on("oAgain", () => oralStep(k));
@@ -513,7 +560,9 @@ async function finishTest(skipEval) {
   const rango = lo === hi ? nivel : `${lo}–${hi}`;
   const fin = new Date().toISOString();
   Datos.put("test_intentos", { id: t.id, inicio: t.inicio, fin, receptivo: t.receptivo || {}, oral: { tareas: t.oral.filter(Boolean), evaluacion: ev }, nivel, nivel_rango: ev?.rango_es ? `${rango} · oral: ${ev.rango_es}` : rango, perfil });
-  Datos.put("perfil", { nivel });
+  if (store().get("testEnCurso", null)?.id === t.id) store().set("testEnCurso", null);
+  // El test solo pone el nivel a quien nunca eligió uno; si ya había, lo decide la persona en el resultado
+  if (store().get("level", null) === null && store().get("perfilSynced", false)) Sala.setLevel(nivel);
   store().set("lastTest", { nivel, rango, fecha: fin, perfil });
   if (g === screenGen) renderResult({ nivel, rango, perfil, ev });
 }
@@ -529,14 +578,14 @@ function renderResult({ nivel, rango, perfil, ev }) {
       <div class="rc-ctx"><b>Habla · confianza ${esc(ev.confianza)}</b>
         <span>${Object.entries(ev.criterios || {}).map(([k, v]) => `${esc({ alcance: "alcance", correccion: "corrección", fluidez: "fluidez", coherencia: "coherencia", pronunciacion: "pronunciación" }[k] || k)}: <b>${esc(v)}</b>`).join(" · ")}</span></div>
       ${list("Lo que lo muestra", ev.evidencia_es)}${list("Tus fortalezas", ev.fortalezas_es)}${list("En qué enfocarte ahora", ev.foco_es)}` : `<p class="muted small">Sin parte oral: el nivel sale solo de comprensión.</p>`}
-    ${nivel !== cur ? `<button class="primary wide" id="tUse">Usar ${nivel} en mis conversaciones (ahora: ${cur})</button>` : `<p class="muted small">Tus conversaciones ya usan ${cur}.</p>`}
+    ${nivel !== cur ? `<button class="${despuesTest ? "ghost" : "primary"} wide" id="tUse">Usar ${nivel} en mis conversaciones</button><p class="muted small" id="tSigue">Si no lo cambias, sigues en ${cur}.</p>` : `<p class="muted small">Tus conversaciones ya usan ${cur}.</p>`}
     ${wrong.length ? `<details class="prefs"><summary>${wrong.length === 1 ? "Repasar la pregunta que fallaste" : `Repasar las ${wrong.length} preguntas que fallaste`}</summary><div class="list">${wrong.map((b) => `
       <div class="li"><span>${esc(b.pregunta)}</span>${b.tipo === "escucha" ? `<span class="small muted">Audio: “${esc(b.audio_en)}”</span>` : ""}
       <span class="ins">${esc(b.opciones[b.correcta])}</span><span class="meta">${esc(b.explicacion_es)}</span></div>`).join("")}</div></details>` : ""}
     <p class="muted small">Estimación con ${[T.resp.length ? `${T.resp.length} preguntas` : "", ev ? (T.oral.filter(Boolean).length === 1 ? "1 respuesta oral" : `${T.oral.filter(Boolean).length} respuestas orales`) : ""].filter(Boolean).join(" y ")}. No es una certificación; compárala con el EF SET para calibrar.</p>
-    ${despuesTest ? `<button class="primary wide" id="tMed">Seguir: la llamada de medición (${nivel})</button>` : `<button class="ghost wide" id="tHome">Volver al inicio</button>`}`);
+    ${despuesTest ? `<button class="primary wide" id="tMed">Seguir: la llamada de medición (${nivel})</button>` : `<button class="ghost wide" id="tHome">Volver</button>`}`);
   on("tMed", () => despuesTest?.(nivel));
-  on("tUse", () => { Sala.setLevel(nivel); $("#tUse").outerHTML = `<p class="ok">✓ Listo: tus conversaciones y lecciones usan ${nivel}.</p>`; });
+  on("tUse", () => { Sala.setLevel(nivel); $("#tSigue").remove(); $("#tUse").outerHTML = `<p class="ok">✓ Listo: tus conversaciones y lecciones usan ${nivel}.</p>`; });
   on("tHome", home);
 }
 const list = (t, arr) => (arr?.length ? `<div class="rc-ctx"><b>${esc(t)}</b><ul class="ul">${arr.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : "");
@@ -593,7 +642,7 @@ async function videoHome(prefill) {
     ${pushSupported() && Notification.permission !== "granted" ? `<button class="ghost wide" id="vPush">${IC.bell}Avisarme cuando una lección esté lista</button>` : ""}
     <h2>Tus lecciones</h2>
     <div class="list" id="vList"><p class="muted small">Cargando…</p></div>
-    <p class="muted small">Cómo funciona: 1) antes de ver, de qué trata y las expresiones clave, 2) idea general sin texto, 3) con el texto en inglés, 4) frase por frase con dictado, explicación y repetición, 5) de nuevo sin texto, 6) conversación con un personaje sobre el tema. Las expresiones van a tu cuaderno de repaso.</p>`);
+    <p class="muted small">Cómo funciona: 1) antes de ver, de qué trata y las expresiones clave, 2) idea general sin texto, 3) con el texto en inglés, 4) frase por frase con dictado, explicación y repetición, 5) de nuevo sin texto, 6) conversación con un personaje sobre el tema. Las expresiones van a tu cuaderno.</p>`);
   $("#vForm").onsubmit = (e) => { e.preventDefault(); fromUrl($("#vUrl").value.trim()); };
   // Con un video ya buscado, el botón de arriba pasa a secundario: el siguiente paso es «Crear lección»
   $("#vUrl").oninput = () => { const b = $("#vBuscar"); if (b) { b.className = "primary wide"; b.textContent = "Buscar el video"; } };
@@ -616,7 +665,7 @@ async function renderLessonList() {
     }
   } catch {}
   const el = $("#vList"); if (!el) return;
-  const estado = (r) => r.estado === "creando" ? "creándose…" : r.estado === "error" ? "no se pudo crear" : r.estado === "atascada" ? "no terminó de crearse" : `paso ${r.paso || 1} de 6`;
+  const estado = (r) => r.estado === "creando" ? "creándose…" : r.estado === "error" ? "no se pudo crear" : r.estado === "atascada" ? "no terminó de crearse" : r.progreso?.conversada ? "terminada" : `paso ${r.paso || 1} de 6`;
   const thumb = (r) => r.video_id
     ? `<img class="lthumb" src="https://i.ytimg.com/vi/${esc(r.video_id)}/mqdefault.jpg" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;lthumb none&quot;></span>'">`
     : `<span class="lthumb none"></span>`;
@@ -1068,7 +1117,8 @@ function stopVideo() { stopRange(); try { YTP?.pauseVideo(); } catch {} }
 /* ---------- lección ---------- */
 const STEPS = ["Antes", "Idea general", "Con texto", "Frase a frase", "De nuevo", "Hablar"];
 let LS = null;   // {row, step, seg, hasVideo}
-async function openLesson(id, step) {
+// conversada: se vuelve de la conversación final; se guarda antes de pintar para que el paso 6 diga que terminó
+async function openLesson(id, step, conversada = false) {
   screen("Lección", "", () => { stopVideo(); videoHome(); });
   body(`<p class="muted">Abriendo…</p>`);
   const g = screenGen;
@@ -1088,6 +1138,7 @@ async function openLesson(id, step) {
   const hechos = new Set(row.progreso.hechos || []);
   let seg0 = 0; while (seg0 < (L.segmentos || []).length - 1 && hechos.has(seg0)) seg0++;
   LS = { row, L, step: step || row.progreso.paso || 1, seg: seg0, hasVideo: false };
+  if (conversada) saveProgress({ paso: 6, conversada: true });
   $("#studyTitle").textContent = row.titulo;
   $("#studySub").textContent = `${row.nivel} · ${({ facil: "fácil para ti", adecuado: "a tu medida", exigente: "exigente", muy_exigente: "muy exigente" })[L.encaje] || ""}`;
   body(`${row.video_id ? `<div class="ytbox"><div id="ytp"></div></div>` : ""}
@@ -1158,18 +1209,19 @@ function step1() {
   const L = LS.L;
   sb_(`
     <p>${esc(L.resumen_es)}</p>
-    <div class="rc-ctx"><b>¿Es para tu nivel?</b><span>${esc(L.encaje_es)}</span></div>
-    ${ENFOQUE_NIVEL[LS.row.nivel] && LS.row.creado >= "2026-11-17" ? `<p class="muted small">Cómo se adapta a ${esc(LS.row.nivel)}: ${ENFOQUE_NIVEL[LS.row.nivel]}</p>` : ""}
-    <div class="rc-ctx"><b>La parte que vas a estudiar: ${parteVideo().rango} (dura ${parteVideo().dura})</b><span>${esc(L.tramo.por_que_es)}</span></div>
+    <p class="muted small">La parte que vas a estudiar: ${parteVideo().rango} (dura ${parteVideo().dura}).</p>
     <div class="rc-ctx"><b>Antes de ver, piensa</b><span>${esc(L.prediccion_es)}</span></div>
-    <h3>Expresiones clave</h3>
+    <h2>Expresiones clave</h2>
     <div class="exprs">${(L.expresiones || []).map(exprHTML).join("")}</div>
-    <button class="ghost wide" id="addAll">Añadir todas al cuaderno de repaso</button>
+    <button class="ghost wide" id="addAll">Añadir todas al cuaderno</button>
     ${nextBtn(2)}
-    <details class="prefs"><summary>¿Muy fácil o muy difícil? Rehacer para otro nivel</summary>
+    <details class="prefs"><summary>Sobre esta lección</summary><div class="stack">
+      <div class="rc-ctx"><b>¿Es para tu nivel?</b><span>${esc(L.encaje_es)}</span></div>
+      ${ENFOQUE_NIVEL[LS.row.nivel] && LS.row.creado >= "2026-11-17" ? `<p class="muted small">Cómo se adapta a ${esc(LS.row.nivel)}: ${ENFOQUE_NIVEL[LS.row.nivel]}</p>` : ""}
+      <div class="rc-ctx"><b>Por qué esta parte</b><span>${esc(L.tramo.por_que_es)}</span></div></div></details>
+    <details class="prefs"><summary>¿Muy fácil o muy difícil? Rehacer para otro nivel</summary><div class="stack">
       <p class="muted small">Usa el mismo video y crea una lección nueva; esta se conserva.</p>
-      <div class="chips">${["A2", "B1", "B2", "C1", "C2"].filter((l) => l !== LS.row.nivel).map((l) => `<button class="chip relevel" data-l="${l}">${l}</button>`).join("")}</div>
-    </details>`);
+      <div class="chips">${["A2", "B1", "B2", "C1", "C2"].filter((l) => l !== LS.row.nivel).map((l) => `<button class="chip relevel" data-l="${l}">${l}</button>`).join("")}</div></div></details>`);
   for (const b of document.querySelectorAll(".relevel")) b.onclick = () => relevel(b.dataset.l);
   wireSay($("#stepBody"));
   const exprs = L.expresiones || [];
@@ -1202,7 +1254,7 @@ function step2() {
   sb_(`
     <p><b>${pv.mira} esta parte sin leer nada: ${pv.rango}.</b> Busca solo la idea general; no te detengas en palabras sueltas.</p>
     <ol class="ul">${g.map((q) => `<li><span>${esc(q.q_en)}</span><br><span class="small muted">${esc(q.q_es)}</span></li>`).join("")}</ol>
-    <button class="primary wide" id="pPlay">${IC.play}${pv.ver} esta parte · dura ${pv.dura}</button>
+    <button class="ghost wide oir" id="pPlay">${IC.play}${pv.ver} esta parte · dura ${pv.dura}</button>
     <button class="ghost wide" id="pAns">Mostrar respuestas</button>
     <div id="ans" hidden>${g.map((q, i) => `<div class="rc-ctx"><b>Pregunta ${i + 1}</b><span>${esc(q.respuesta_es)}</span></div>`).join("")}</div>
     ${selfRate("comprension_inicial", "¿Cuánto entendiste en esta primera vez?")}
@@ -1240,14 +1292,14 @@ function step3() {
   sb_(`
     <p><b>La misma parte, ahora con el texto en inglés: ${parteVideo().rango}.</b> Toca una línea para oírla de nuevo.</p>
     ${Sala.tactil && !store().get("pistaTraducir", false) ? `<p class="muted small lpista" id="trPista">Mantén presionada una línea para ver su traducción.</p>` : ""}
-    <div class="rc-actions"><button class="primary big" id="cPlay">${IC.play}Ver con texto</button><button class="ghost" id="cSlow">${IC.play}0,75×</button></div>
+    <div class="rc-actions"><button class="ghost big oir" id="cPlay">${IC.play}Ver con texto</button><button class="ghost" id="cSlow">${IC.play}0,75×</button></div>
     <button class="ghost wide" id="elIr">Elegir frases para practicar</button>
-    <p class="muted small" id="elPista" hidden>Toca las frases que quieras practicar. Puedes oírlas, repetirlas y guardarlas en tu repaso.</p>
-    <div class="transcript" id="tr">${lines.map((c, i) => `<div class="tlrow"><button class="tline" data-i="${i}" data-t="${c.t}"><span class="ts">${mmss(c.t)}</span> ${esc(c.text)}${Datos.has(c.text) ? ` <span class="el-ya" title="Ya está en tu repaso">✓</span>` : ""}</button><button class="ttr" data-i="${i}" aria-label="Traducir esta línea" title="Traducir">ES</button></div>`).join("")}</div>
+    <p class="muted small" id="elPista" hidden>Toca las frases que quieras practicar. Puedes oírlas, repetirlas y guardarlas en tu cuaderno.</p>
+    <div class="transcript" id="tr">${lines.map((c, i) => `<div class="tlrow"><button class="tline" data-i="${i}" data-t="${c.t}"><span class="ts">${mmss(c.t)}</span> ${esc(c.text)}${Datos.has(c.text) ? ` <span class="el-ya" title="Ya está en tu cuaderno">✓</span>` : ""}</button><button class="ttr" data-i="${i}" aria-label="Traducir esta línea" title="Traducir">ES</button></div>`).join("")}</div>
     <div class="el-barra" id="elBarra" hidden role="region" aria-label="Frases elegidas">
       <span id="elN" aria-live="polite">0 elegidas</span>
       <button class="primary" id="elPract" disabled>Practicar</button>
-      <button class="ghost" id="elGuardar" disabled>Guardar en mi repaso</button>
+      <button class="ghost" id="elGuardar" disabled>Guardar en mi cuaderno</button>
       <button class="linklike" id="elSalir">Cancelar</button>
     </div>
     <div id="elPanel" hidden></div>
@@ -1276,7 +1328,7 @@ function step3() {
     b.addEventListener("contextmenu", (e) => e.preventDefault());   // Android: sin el menú del sistema
   }
   for (const b of document.querySelectorAll(".ttr")) b.onclick = () => traducirLinea(Number(b.dataset.i));
-  /* ---- Elegir frases del texto: practicarlas aquí y guardarlas en el repaso ---- */
+  /* ---- Elegir frases del texto: practicarlas aquí y guardarlas en el cuaderno ---- */
   let eligiendo = false;
   const elegidas = new Set();
   const pintarBarra = () => {
@@ -1314,14 +1366,14 @@ function step3() {
       const row = Datos.addCard({ origen: "manual", escena: LS.row.titulo, correcta: c.text, tip: trad[i] || null, contexto: null, leccion_id: LS.row.id });
       if (row) nuevas++; else ya++;
       const b = document.querySelector(`.tline[data-i="${i}"]`);
-      if (b && !b.querySelector(".el-ya")) b.insertAdjacentHTML("beforeend", ` <span class="el-ya" title="Ya está en tu repaso">✓</span>`);
+      if (b && !b.querySelector(".el-ya")) b.insertAdjacentHTML("beforeend", ` <span class="el-ya" title="Ya está en tu cuaderno">✓</span>`);
     }
-    return `${nuevas ? `${nuevas === 1 ? "1 frase guardada" : `${nuevas} frases guardadas`} en tu repaso` : ""}${nuevas && ya ? " · " : ""}${ya ? `${ya === 1 ? "1 ya estaba" : `${ya} ya estaban`}` : ""}.`;
+    return `${nuevas ? `${nuevas === 1 ? "1 frase guardada" : `${nuevas} frases guardadas`} en tu cuaderno` : ""}${nuevas && ya ? " · " : ""}${ya ? `${ya === 1 ? "1 ya estaba" : `${ya} ya estaban`}` : ""}.`;
   }
   on("elGuardar", async () => {
     const b = $("#elGuardar"); b.disabled = $("#elPract").disabled = true; b.textContent = "Guardando…";
     const msg = await guardar(orden());
-    b.textContent = "Guardar en mi repaso";
+    b.textContent = "Guardar en mi cuaderno";
     modoElegir(false);
     $("#elMsg")?.remove();
     $("#elFin").insertAdjacentHTML("afterbegin", `<p class="ok small" id="elMsg" role="status">${esc(msg)}</p>`);
@@ -1338,9 +1390,9 @@ function step3() {
           <button class="mini" id="epNext" ${k + 1 < ids.length ? "" : "disabled"} aria-label="Frase siguiente">›</button></div>
         <span class="en">${esc(c.text)}</span>
         <div class="rc-actions"><button class="ghost" id="epOir">${IC.play}Escuchar</button><button class="ghost" id="epLento">${IC.play}En lento</button></div>
-        <button class="primary" id="shGo">${IC.mic}Repetir esta frase</button><div id="shRes"></div>
+        <button class="ghost" id="shGo">${IC.mic}Repetir esta frase</button><div id="shRes"></div>
       </div>
-      <div class="rc-actions"><button class="ghost" id="epGuardar">${Datos.has(c.text) ? "✓ En tu repaso" : "Guardar estas en mi repaso"}</button><button class="linklike" id="epVolver">Volver al texto</button></div>`;
+      <div class="rc-actions"><button class="ghost" id="epGuardar">${Datos.has(c.text) ? "✓ En tu cuaderno" : "Guardar estas en mi cuaderno"}</button><button class="linklike" id="epVolver">Volver al texto</button></div>`;
     if (Datos.has(c.text) && ids.every((j) => Datos.has(lines[j].text))) $("#epGuardar").disabled = true;
     on("epOir", () => playRange(c.t, fin, { text: c.text }));
     on("epLento", () => { stopVideo(); sayEN(c.text, { rate: "-30%" }); });
@@ -1416,7 +1468,7 @@ function step4() {
     <div class="segnav"><button class="mini" id="sPrev" ${k ? "" : "disabled"}>‹</button>
       <span>Segmento ${k + 1} de ${segs.length}${done.has(k) ? " · ✓" : ""}</span>
       <button class="mini" id="sNext2" ${k + 1 < segs.length ? "" : "disabled"}>›</button></div>
-    <div class="rc-actions"><button class="primary big" id="sPlay">${IC.play}Escuchar</button><button class="ghost" id="sSlow">${IC.play}Lento</button><button class="ghost" id="sLoop">${IC.loop}×3</button></div>
+    <div class="rc-actions"><button class="ghost big oir" id="sPlay">${IC.play}Escuchar</button><button class="ghost" id="sSlow">${IC.play}Lento</button><button class="ghost" id="sLoop">${IC.loop}×3</button></div>
     ${d ? `<div class="rc-ctx"><b>Dictado · completa lo que oyes</b><p class="dict">${dictHTML}</p><button class="ghost" id="sCheck">Comprobar</button><div id="dRes"></div></div>` : ""}
     <button class="ghost wide" id="sReveal">Ver texto y explicación</button>
     <div id="sExp" hidden class="stack">
@@ -1426,8 +1478,8 @@ function step4() {
     </div>
     <div class="rc-ctx shadow"><b>Shadowing${s.shadowing ? " · recomendado aquí" : ""}</b>
       <span class="small">Escucha y repite imitando ritmo y entonación, casi al mismo tiempo que el hablante. Luego mira qué palabras salieron claras.</span>
-      <button class="primary" id="shGo">${IC.mic}Repetir esta frase</button><div id="shRes"></div></div>
-    ${k + 1 < segs.length ? `<button class="ghost wide" id="sNext">Siguiente segmento ›</button>` : nextBtn(5)}`);
+      <button class="ghost" id="shGo">${IC.mic}Repetir esta frase</button><div id="shRes"></div></div>
+    ${k + 1 < segs.length ? `<button class="primary wide" id="sNext">Siguiente segmento ›</button>${k >= 2 ? `<button class="ghost wide" id="sCorta">Pasar a verlo de nuevo</button>` : ""}` : nextBtn(5)}`);
   const play = (rate) => playRange(s.inicio, s.fin, { rate, text: s.texto });
   on("sPlay", () => { loopRun++; play(1); });
   on("sSlow", () => { loopRun++; play(0.75); });
@@ -1443,8 +1495,7 @@ function step4() {
   on("sPrev", () => goSeg(k - 1));
   on("sNext2", () => goSeg(k + 1));
   on("sNext", () => { markDone(k); goSeg(k + 1); $("#studyWrap").scrollTop = 0; });
-  wireNext(5);
-  on("stNext", () => { markDone(k); advanceTo(5); });
+  for (const id of ["stNext", "sCorta"]) on(id, () => { markDone(k); advanceTo(5); });
   on("sReveal", () => { $("#sExp").hidden = false; $("#sReveal").hidden = true; markDone(k); });
   for (const b of document.querySelectorAll(".addx")) b.onclick = () => {
     Datos.addCard({ origen: "video", escena: LS.row.titulo, correcta: b.dataset.x, tip: null, contexto: s.texto, leccion_id: LS.row.id });
@@ -1513,7 +1564,7 @@ function step5() {
   sb_(`
     <p><b>${pv.mira} otra vez la misma parte, sin texto: ${pv.rango}.</b> Compara con la primera vez.</p>
     <div class="rc-ctx"><b>Para pensar</b><span>${esc(LS.L.reflexion_es)}</span></div>
-    <button class="primary wide" id="fPlay">${IC.play}${pv.ver} esta parte · dura ${pv.dura}</button>
+    <button class="ghost wide oir" id="fPlay">${IC.play}${pv.ver} esta parte · dura ${pv.dura}</button>
     ${selfRate("comprension_final", "¿Cuánto entendiste ahora?")}
     <div id="gain"></div>
     ${nextBtn(6)}`);
@@ -1531,18 +1582,25 @@ const nivelHabla = (n) => (n === "C2" ? "C1" : NIVELES_HABLA.includes(n) ? n : n
 function step6() {
   const p = LS.L.personaje || {};
   const exprs = (LS.L.expresiones || []).map((e) => e.en);
+  const { conversada: terminada, comprension_inicial: c1, comprension_final: c2 } = LS.row.progreso;
+  const listas = terminada ? Datos.due().length : 0;
   const mine = LS, guardado = nivelHabla(LS.row.progreso.nivel_habla);
   let test = nivelHabla(store().get("lastTest", null)?.nivel), elegido = guardado || test || nivelHabla(Sala.level()) || "B1", tocado = !!guardado;
   sb_(`
-    <div class="stack"><p class="rc-q small" style="margin:0">¿En qué nivel quieres practicar?</p>
-      <div class="rates five" role="group" aria-label="Nivel de la conversación">${NIVELES_HABLA.map((n) => `<button class="rate" data-nv="${n}"><span>${n}</span></button>`).join("")}</div>
-      <p class="muted small" id="nvNota" style="margin:0"></p></div>
-    <p><b>Úsalo hablando.</b> ${esc(p.nombre || "Un personaje")}${p.who_es ? ` (${esc(String(p.who_es).replace(/\.+$/, ""))})` : ""} quiere conversar contigo sobre el tema del video. Intenta usar estas expresiones:</p>
+    ${terminada ? `<div class="donecard"><span class="donemark" aria-hidden="true">✓</span><h2>Lección terminada</h2>
+      ${c1 != null && c2 > c1 ? `<p class="muted">Subiste de ${c1} % a ${c2} % de comprensión.</p>` : ""}
+      <button class="primary wide" id="l6Sigue">${listas ? `Repasar mis frases · ${listas}` : "Volver a mis lecciones"}</button></div>` : ""}
+    <p><b>${terminada ? "¿Otra ronda?" : "Úsalo hablando."}</b> ${esc(p.nombre || "Un personaje")}${p.who_es ? ` (${esc(String(p.who_es).replace(/\.+$/, ""))})` : ""} quiere conversar contigo sobre el tema del video. Intenta usar estas expresiones:</p>
     <div class="chips">${exprs.map((x) => `<span class="chip static">${esc(x)}</span>`).join("")}</div>
-    <button class="primary wide" id="talkGo">${IC.mic}Conversar con ${esc(p.nombre || "el personaje")}</button>
+    <button class="${terminada ? "ghost" : "primary"} wide" id="talkGo">${IC.mic}${terminada ? "Conversar otra vez" : `Conversar con ${esc(p.nombre || "el personaje")}`}</button>
+    <details class="prefs"><summary id="nvSum"></summary><div class="stack">
+      <div class="rates five" role="group" aria-label="Nivel de la conversación">${NIVELES_HABLA.map((n) => `<button class="rate" data-nv="${n}"><span>${n}</span></button>`).join("")}</div>
+      <p class="muted small" id="nvNota" style="margin:0"></p></div></details>
     <p class="muted small">Las correcciones de esta conversación van a tu cuaderno, igual que en las demás escenas.</p>`);
+  on("l6Sigue", () => (listas ? Repaso.open() : videoHome()));
   const pintarNivel = () => {
     for (const b of document.querySelectorAll("[data-nv]")) { const on_ = b.dataset.nv === elegido; b.classList.toggle("sug", on_); b.setAttribute("aria-pressed", String(on_)); }
+    if ($("#nvSum")) $("#nvSum").textContent = `Nivel del personaje: ${elegido} · cambiar`;
     const nota = $("#nvNota");
     if (nota) nota.textContent = `${test ? `Por defecto es el nivel de tu test (${test}).` : `Aún no tienes test, así que por defecto es tu nivel (${nivelHabla(Sala.level()) || "B1"}).`} Cambia cómo te habla el personaje; las expresiones de la lección son las mismas.`;
   };
@@ -1662,30 +1720,54 @@ function confirmDrop(anchor, titles, onYes) {
   w.querySelector('[data-a="yes"]').onclick = () => { w.remove(); onYes(); };
 }
 /* ---------------- recordatorio diario ---------------- */
-function reminderScreen() {
+const aLas = (h) => `${Number(h) === 13 ? "la" : "las"} ${Sala.hourLabel(h)}`;
+// ¿Tiene sentido ofrecerlo? Solo con avisos disponibles, sin bloquear y sin recordatorio activo
+const puedeRecordar = () => pushSupported() && !pushDenied() && !store().get("recordatorio", {}).activo;
+// Se llama directamente desde un toque: el permiso del teléfono se pide sin esperas antes (lo exige iOS).
+// Devuelve { ok, motivo, hora, cuando }: «motivo» es el texto para mostrar; «cuando», por ejemplo «las 7:00 p. m.».
+function activarRecordatorio(hora = store().get("recordatorio", {}).hora ?? 19) {
+  return askPush().then(async (ok) => {
+    if (!ok) return { ok: false, motivo: pushDenied() ? "Tienes los avisos bloqueados: actívalos en Ajustes › Notificaciones." : pushSupported() ? "No se pudieron activar los avisos. Inténtalo de nuevo." : "Este navegador no permite avisos." };
+    await guardarRecordatorio(true, hora);
+    return { ok: true, motivo: "", hora: Number(hora), cuando: aLas(hora) };
+  }).catch(() => ({ ok: false, motivo: "No se pudo guardar. Revisa tu conexión e intenta de nuevo." }));
+}
+async function guardarRecordatorio(activo, hora) {
+  const recordatorio = { activo, hora: Number(hora), tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  await savePerfil({ recordatorio });
+  store().set("recordatorio", recordatorio);
+}
+function reminderScreen(msg = "") {
   screen("Recordatorio diario", "Solo si ese día aún no practicaste", home);
-  const r = store().get("recordatorio", {});
-  const hora = r.hora ?? 19;
+  if (!pushSupported()) {
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    body(ios && !navigator.standalone ? `<p><b>Para recibir avisos en iPhone o iPad:</b></p>
+      <ol class="steps-list"><li>Toca <b>Compartir</b> en el navegador.</li><li>Elige <b>«Agregar a inicio»</b>.</li><li>Abre la app desde ese ícono. Si te pide entrar, usa tu correo y tu contraseña.</li></ol>
+      <p class="muted small">Después vuelve a esta pantalla y activa el recordatorio.</p>` : `<p>Este navegador no permite avisos.</p>`);
+    return;
+  }
+  const r = store().get("recordatorio", {}), hora = Number(r.hora ?? 19);
   body(`
-    <p>Te enviamos un aviso a la hora que elijas. Si ese día ya conversaste o repasaste, no te llega nada.</p>
-    <label class="check"><input type="checkbox" id="rmOn" ${r.activo ? "checked" : ""}> Recordarme cada día</label>
+    <p>${r.activo ? `Te avisamos a <b>${aLas(hora)}</b>, solo los días que no hayas practicado.` : "Te enviamos un aviso a la hora que elijas. Si ese día ya conversaste o repasaste, no te llega nada."}</p>
     <label for="rmHour">Hora</label>
-    <select id="rmHour">${Array.from({ length: 17 }, (_, i) => i + 6).map((h) => `<option value="${h}" ${h === Number(hora) ? "selected" : ""}>${Sala.hourLabel(h)}</option>`).join("")}</select>
-    <button class="primary wide" id="rmSave">Guardar</button>
-    <p class="small" id="rmMsg" role="status"></p>
-    ${pushSupported() ? `<button class="ghost wide" id="rmTest">Enviar un aviso de prueba</button>` : `<div class="notice" style="margin:0">En iPhone, los avisos solo funcionan con la app agregada a la pantalla de inicio.</div>`}`);
+    <select id="rmHour">${Array.from({ length: 17 }, (_, i) => i + 6).map((h) => `<option value="${h}" ${h === hora ? "selected" : ""}>${Sala.hourLabel(h)}</option>`).join("")}</select>
+    <button class="primary wide" id="rmSave">${r.activo ? "Cambiar hora" : "Activar recordatorio"}</button>
+    ${r.activo ? `<button class="ghost wide" id="rmOff">Desactivar</button>` : ""}
+    <p class="small" id="rmMsg" role="status">${esc(msg)}</p>
+    ${r.activo ? `<button class="linklike" id="rmTest">Enviar un aviso de prueba</button>` : ""}`);
+  const g = screenGen;
   on("rmTest", (ev) => testPush(ev.currentTarget));
   on("rmSave", () => {
-    const activo = $("#rmOn").checked, msg = $("#rmMsg"), btn = $("#rmSave");
-    const permiso = activo ? askPush() : Promise.resolve(true);   // se pide dentro del toque (lo exige iOS)
-    btn.disabled = true;
-    permiso.then(async (ok) => {
-      if (!ok) { msg.textContent = pushDenied() ? "Tienes los avisos bloqueados: actívalos en Ajustes › Notificaciones." : "No se pudieron activar los avisos. ¿La app está en tu pantalla de inicio?"; return; }
-      const recordatorio = { activo, hora: Number($("#rmHour").value), tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
-      await savePerfil({ recordatorio });
-      store().set("recordatorio", recordatorio);
-      msg.textContent = activo ? `Listo: cada día a ${recordatorio.hora === 13 ? "la" : "las"} ${Sala.hourLabel(recordatorio.hora)}, si aún no has practicado.` : "Recordatorio desactivado.";
-    }).catch(() => { msg.textContent = "No se pudo guardar. Revisa tu conexión e intenta de nuevo."; }).finally(() => { btn.disabled = false; });
+    const btn = $("#rmSave"); btn.disabled = true;
+    activarRecordatorio($("#rmHour").value).then((x) => {
+      if (g !== screenGen) return;
+      if (x.ok) reminderScreen("✓ Guardado."); else { btn.disabled = false; $("#rmMsg").textContent = x.motivo; }
+    });
+  });
+  on("rmOff", () => {
+    const btn = $("#rmOff"); btn.disabled = true;
+    guardarRecordatorio(false, hora).then(() => { if (g === screenGen) reminderScreen("Recordatorio desactivado."); })
+      .catch(() => { if (g === screenGen) { btn.disabled = false; $("#rmMsg").textContent = "No se pudo guardar. Revisa tu conexión e intenta de nuevo."; } });
   });
 }
 function goalsSummary() {
@@ -1711,6 +1793,7 @@ function goalsScreen() {
     <button class="primary wide" id="gSave">Guardar</button>
     <div id="gOut"></div>`);
   for (const b of document.querySelectorAll(".chip.goal")) b.onclick = () => { b.classList.toggle("on"); };
+  for (const id of ["gCtx", "gSit"]) window.Prep?.recordar(id, id);
   on("gSave", async () => {
     const objetivos = {
       nombre: $("#gName").value.trim().slice(0, 40),
@@ -1722,7 +1805,8 @@ function goalsScreen() {
     $("#gSave").disabled = true;
     try {
       await savePerfil({ objetivos });
-      $("#gOut").innerHTML = `<div class="notice">✓ Guardado. Desde ahora las conversaciones y las lecciones tienen en cuenta tus objetivos.</div>
+      for (const id of ["gCtx", "gSit"]) window.Prep?.anotar(id, null);
+      $("#gOut").innerHTML = `<div class="notice" data-kind="info" role="status">✓ Guardado. Desde ahora las conversaciones y las lecciones tienen en cuenta tus objetivos.</div>
         <button class="primary wide" id="gScenes">Crear 4 escenas para mis objetivos</button>
         <p class="muted small">Tardan unos 20 segundos. Aparecen en tu pantalla de inicio.</p>`;
       on("gScenes", () => makeGoalScenes($("#gScenes")));
@@ -1758,31 +1842,21 @@ async function makeGoalScenes(btn, confirmar) {
    ===================================================================== */
 function sceneHome() {
   screen("Crea tu escena", `Nivel ${Sala.level()}`, home);
-  const mine = myScenes();
   const ex = (goals().para_que || []).map((k) => GOAL_EXAMPLES[k]).filter(Boolean);
-  const examples = (ex.length ? ex : [GOAL_EXAMPLES.viajes, GOAL_EXAMPLES.cotidiano, GOAL_EXAMPLES.entrevistas, GOAL_EXAMPLES.salud]).slice(0, 4);
+  const conPase = document.body.classList.contains("con-pase");   // quien tiene pase viene a preparar una entrevista
+  const examples = (ex.length ? ex : conPase ? [GOAL_EXAMPLES.entrevistas, GOAL_EXAMPLES.trabajo, GOAL_EXAMPLES.reuniones, GOAL_EXAMPLES.ventas] : [GOAL_EXAMPLES.viajes, GOAL_EXAMPLES.cotidiano, GOAL_EXAMPLES.entrevistas, GOAL_EXAMPLES.salud]).slice(0, 4);
   body(`
     <p>Describe la situación que quieres ensayar, en español o en inglés: quién es la otra persona, dónde están y qué quieres lograr.</p>
     <textarea id="scDesc" rows="4" placeholder="Ej.: ${esc(examples[0])}"></textarea>
-    <div class="chips">${examples.map((x) => `<button class="chip ex">${esc(x)}</button>`).join("")}</div>
+    <div class="chips" id="scEj">${examples.map((x) => `<button class="chip ex">${esc(x)}</button>`).join("")}</div>
     <button class="primary wide" id="scGo">Crear personaje</button>
     <div id="scOut"></div>
-    <button class="ghost wide" id="scGoals">${goalsSummary() ? "Crear 4 escenas para mis objetivos" : "Primero, cuéntame tus objetivos"}</button>
-    ${mine.length ? `<h3>Tus escenas</h3><div class="list">${mine.map((s) => `<div class="li"><span><b>${esc(s.title)}</b> · ${esc(s.name)}</span><span class="meta">${esc(s.desc)}</span><button class="linklike" data-del="${esc(s.id)}">Borrar</button></div>`).join("")}</div>` : ""}`);
-  for (const b of document.querySelectorAll(".chip.ex")) b.onclick = () => { $("#scDesc").value = b.textContent; };
-  for (const b of document.querySelectorAll("[data-del]")) b.onclick = () => {
-    b.hidden = true;
-    const w = document.createElement("div"); w.className = "ldel";
-    w.innerHTML = `<p class="small" style="margin:6px 0 0">¿Borrar esta escena? No se puede deshacer.</p><div class="lname-btns"><button class="ldanger" data-a="yes">Sí, borrar</button><button class="ghost" data-a="no">No</button></div>`;
-    b.after(w);
-    w.querySelector('[data-a="no"]').onclick = () => { w.remove(); b.hidden = false; };
-    const yes = w.querySelector('[data-a="yes"]');
-    yes.onclick = async () => {
-      yes.disabled = true;
-      try { await deleteScene(b.dataset.del); sceneHome(); } catch { yes.disabled = false; yes.textContent = "Sin conexión. Reintentar"; }
-    };
-  };
-  on("scGoals", (ev) => (goalsSummary() ? makeGoalScenes(ev.currentTarget) : goalsScreen()));
+    ${goalsSummary() ? `<button class="ghost wide" id="scGoals">Crear 4 escenas para mis objetivos</button>` : ""}`);
+  window.Prep?.recordar("scDesc", "escena");
+  for (const b of document.querySelectorAll(".chip.ex")) b.onclick = () => { $("#scDesc").value = b.textContent; $("#scGo").focus(); };
+  on("scGoals", (ev) => makeGoalScenes(ev.currentTarget));
+  // Con el personaje listo, la acción es practicar: se ocultan los ejemplos y los otros botones. Si la creación falla, vuelven
+  const conPersonaje = (si) => { for (const id of ["#scEj", "#scGo", "#scGoals"]) if ($(id)) $(id).hidden = si; };
   on("scGo", async () => {
     const desc = $("#scDesc").value.trim();
     if (desc.length < 8) { $("#scOut").innerHTML = err("Cuéntame un poco más de la situación."); return; }
@@ -1804,13 +1878,16 @@ function sceneHome() {
           store().set("myScenes", escenas);
           store().set("escenasSinSubir", true);       // se apaga cuando el servidor confirma; si falla, se sube al sincronizar
           savePerfil({ escenas }).catch(() => {});
+          window.Prep?.anotar("escena", null);
           leave(); Sala.startScene(scene);
         };
         if (cur.length >= 16) confirmDrop($("#scSave"), cur.slice(15).map((s) => s.title), doSave); else doSave();
       });
       on("scRedo", () => $("#scGo").click());
+      conPersonaje(true);
+      $("#scOut").scrollIntoView({ block: "start" });
     } catch (e) {
-      if (g === screenGen) $("#scOut").innerHTML = err(Sala.limiteMsg(e) || "No pude crear la escena. Intenta de nuevo.");
+      if (g === screenGen) { conPersonaje(false); $("#scOut").innerHTML = err(Sala.limiteMsg(e) || "No pude crear la escena. Intenta de nuevo."); }
     } finally { const b = $("#scGo"); if (b && g === screenGen) b.disabled = false; }
   });
 }
@@ -1853,8 +1930,8 @@ async function tutorialsScreen() {
     v.querySelector("video").play().catch(() => {});
   };
 }
-async function progress() {
-  screen("Mi progreso", "Últimas 4 semanas", home);
+async function progress(volver = home) {
+  screen("Mi progreso", "Últimas 4 semanas", volver, "‹ Volver");
   body(`<p class="muted">Cargando…</p>`);
   const sb = Sala.sb();
   const since = new Date(Date.now() - 28 * 864e5).toISOString();
@@ -1907,8 +1984,10 @@ async function progress() {
   const top = Object.keys(votes).sort((x, y) => votes[y] - votes[x])[0];
   const cur = Sala.level();
   const suggest = top && nSes >= 3 && top !== cur ? top : null;
+  const vacio = !S.some((x) => in28(x.inicio)) && !R.some((x) => in28(x.repasado)) && !P.length && !LL.length;
+  const conPase = document.body.classList.contains("con-pase");
   body(`
-    ${!S.some((x) => in28(x.inicio)) && !R.some((x) => in28(x.repasado)) && !P.length && !LL.length ? `<div class="notice" style="margin:0">Aún no hay práctica en estas semanas. Con una conversación corta empiezan a llenarse estos números. <button class="primary wide" id="pgStart" style="margin-top:8px">Elegir una escena</button></div>` : ""}
+    ${vacio ? `<div class="notice" data-kind="info">Aún no hay práctica en estas semanas. Cuando converses, aquí verás tus minutos, tus palabras y tus repasos. <button class="primary wide" id="pgStart" style="margin-top:8px">${conPase ? "Preparar mi entrevista" : "Elegir una conversación"}</button></div>` : `
     <div class="kpis">
       <div><small>Minutos hablando</small><b>${delta(a.min, b.min)}</b></div>
       <div><small>Palabras tuyas</small><b>${delta(a.pal, b.pal)}</b></div>
@@ -1918,55 +1997,74 @@ async function progress() {
       <div><small>Lecciones nuevas</small><b>${delta(a.lec, b.lec)}</b></div>
     </div>
     <p class="muted small">Esta semana frente a la anterior (▲▼). Todo medido por la app; «Recordaste» = repasos que no marcaste «Otra vez».</p>
-    <h3>Minutos hablando por día · ${streak ? `racha de ${streak} día${streak > 1 ? "s" : ""}` : "sin racha activa"}</h3>
-    <div class="bars">${perDay.map((m, i) => `<div title="${m} min"><span style="height:${Math.round((m / maxD) * 100)}%"></span><small>${days[i].toLocaleDateString("es-CO", { weekday: "narrow" })}</small></div>`).join("")}</div>
-    <div class="rc-ctx"><b>Cuaderno</b><span>${Datos.all().length} ${Datos.all().length === 1 ? "frase" : "frases"} · ${Datos.due().length} ${Datos.due().length === 1 ? "pendiente" : "pendientes"} hoy</span></div>
+    <h2>Minutos hablando por día · ${streak ? `racha de ${streak} día${streak > 1 ? "s" : ""}` : "sin racha activa"}</h2>
+    <div class="bars">${perDay.map((m, i) => `<div title="${m} min"><span style="height:${Math.round((m / maxD) * 100)}%"></span><small>${days[i].toLocaleDateString("es-CO", { weekday: "narrow" })}</small></div>`).join("")}</div>`}
+    ${Datos.all().length ? `<div class="rc-ctx"><b>Cuaderno</b><span>${Datos.all().length} ${Datos.all().length === 1 ? "frase" : "frases"} · ${Datos.due().length} ${Datos.due().length === 1 ? "pendiente" : "pendientes"} hoy</span></div>` : ""}
     ${suggest ? `<div class="rc-ctx"><b>Sugerencia de nivel (estimada)</b><span>Tus últimas ${nSes} conversaciones suenan a <b>${suggest}</b>; tienes configurado ${cur}.</span>
       <button class="primary" id="lvUse">Cambiar a ${suggest}</button></div>` : ""}
-    <h3>Historial de tests</h3>
+    <h2>Historial de tests</h2>
     ${TT.length ? `<div class="list">${TT.map((t) => `<div class="li"><span><b>${esc(t.nivel)}</b> · ${esc(t.nivel_rango || "")}</span><span class="meta">${new Date(t.fin).toLocaleDateString("es-CO")} · ${Object.entries(t.perfil || {}).map(([k, v]) => `${SKILL[k] || k} ${v}`).join(" · ")}</span></div>`).join("")}</div>` : `<p class="muted small">Aún no has hecho el test. <button class="linklike" id="goTest">Hacerlo ahora</button></p>`}
-    ${LL.length ? `<h3>Lecciones del mes</h3><div class="list">${LL.map((l) => `<button class="li lesson" data-id="${esc(l.id)}"><b>${esc(l.titulo)}</b><span class="meta">paso ${l.progreso?.paso || 1} de 6${l.progreso?.comprension_final != null ? ` · comprensión ${l.progreso.comprension_inicial ?? "?"} → ${l.progreso.comprension_final} %` : ""}</span></button>`).join("")}</div>` : ""}`);
-  on("lvUse", () => { Sala.setLevel(suggest); progress(); });
-  on("goTest", testIntro);
-  on("pgStart", home);
+    ${LL.length ? `<h2>Lecciones del mes</h2><div class="list">${LL.map((l) => `<button class="li lesson" data-id="${esc(l.id)}"><b>${esc(l.titulo)}</b><span class="meta">${l.progreso?.conversada ? "terminada" : `paso ${l.progreso?.paso || 1} de 6`}${l.progreso?.comprension_final != null ? ` · comprensión ${l.progreso.comprension_inicial ?? "?"} → ${l.progreso.comprension_final} %` : ""}</span></button>`).join("")}</div>` : ""}`);
+  on("lvUse", () => { Sala.setLevel(suggest); progress(volver); });
+  on("goTest", () => { despuesTest = null; testIntro(); });
+  on("pgStart", () => {   // por Hoy, para que «atrás» desde la entrevista no deje en Tú
+    home(); document.querySelector(`.tabbar [data-tab="${conPase ? "hoy" : "conversar"}"]`).click();
+    if (conPase) $("#prepBtn").click();
+  });
   for (const b of document.querySelectorAll(".lesson")) b.onclick = () => openLesson(b.dataset.id);
 }
 
 /* ---------------- arranque ---------------- */
 // practiced: la conversación tuvo turnos (lo indica app.js); solo entonces cuenta como hecha
 /* ---------------- cambiar contraseña ---------------- */
+// forced: "nueva" = enlace de invitación o recuperación (todavía no hay clave) · true = entró con la clave inicial
 function passwordScreen(forced = false) {
-  // En el paso obligatorio la salida es cerrar la sesión: nadie queda encerrado en esta pantalla.
-  const atras = forced ? () => document.getElementById("signOut")?.click() : () => Sala.backHome();
-  const nueva = forced === "nueva";
-  screen(nueva ? "Crea tu contraseña" : "Cambiar contraseña", forced ? "Paso obligatorio" : "", atras, forced ? "‹ Salir" : "‹ Inicio");
-  body(`${forced ? `<div class="notice" data-kind="info">${nueva ? "Elige la contraseña con la que vas a entrar a la app." : "Entraste con la clave inicial. Elige una contraseña solo tuya para seguir."}</div>` : `<label for="pwOld">Contraseña actual</label><input id="pwOld" type="password" autocomplete="current-password">`}
-    <label for="pwNew">Contraseña nueva (mínimo 8 caracteres)</label><input id="pwNew" type="password" autocomplete="new-password" minlength="8">
-    <label for="pwNew2">Repite la contraseña nueva</label><input id="pwNew2" type="password" autocomplete="new-password">
+  const nueva = forced === "nueva", guardar = nueva ? "Guardar y empezar" : "Guardar contraseña";
+  screen(nueva ? "Crea tu contraseña" : "Cambiar contraseña", forced ? "Paso obligatorio" : "", forced ? salir : home, forced ? "‹ Salir" : "‹ Volver");
+  // Con formulario y correo el teléfono ofrece guardar la clave, y la persona ve con qué correo entra
+  body(`<form id="pwForm" class="stack" novalidate>
+    ${forced ? `<div class="notice" data-kind="info">${nueva ? "Elige la contraseña con la que vas a entrar a la app." : "Entraste con la clave inicial. Elige una contraseña solo tuya para seguir."}</div>` : ""}
+    <label for="pwUser">Tu correo para entrar</label><input id="pwUser" type="email" autocomplete="username" readonly>
+    ${forced ? "" : `<label for="pwOld">Contraseña actual</label><input id="pwOld" type="password" autocomplete="current-password">`}
+    <label for="pwNew">Contraseña nueva (mínimo 8 caracteres)</label><input id="pwNew" type="password" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false">
     <div id="pwErr"></div>
-    <button class="primary wide" id="pwGo">Guardar contraseña</button>`);
-  Sala.ojoClave(document.getElementById("studyBody"));
-  on("pwGo", async () => {
-    const show = (m) => { $("#pwErr").innerHTML = err(m); };
-    const nueva = $("#pwNew").value, otra = $("#pwNew2").value;
-    const { data: u } = await Sala.sb().auth.getUser();
-    const email = u?.user?.email?.toLowerCase() || "";
-    if (nueva.length < 8) return show("Usa al menos 8 caracteres.");
-    if (nueva !== otra) return show("Las dos contraseñas no coinciden.");
-    if (nueva.toLowerCase() === email.split("@")[0] || nueva.toLowerCase() === email) return show("Elige una contraseña distinta a tu usuario.");
-    const b = $("#pwGo"); b.disabled = true; b.textContent = "Guardando…";
+    <button class="primary wide" id="pwGo">${guardar}</button></form>`);
+  Sala.ojoClave($("#studyBody"));
+  if (forced) $("#pwNew").nextElementSibling.click();   // se ve lo que se escribe: por eso no hace falta repetirla
+  const show = (m) => { $("#pwErr").innerHTML = err(m); };
+  let email = "";
+  const conCorreo = Sala.sb().auth.getSession().then(({ data }) => { email = data?.session?.user?.email?.toLowerCase() || ""; if ($("#pwUser")) $("#pwUser").value = email; }, () => {});
+  // «Salir» (o el gesto atrás) no cierra la sesión sin avisar: el enlace del correo sirve una sola vez
+  function salir() {
+    $("#pwGo").hidden = true;   // una sola acción mientras decide
+    $("#pwErr").innerHTML = `<div class="notice" data-kind="warn" role="alert">${nueva ? "Si sales ahora te quedas sin contraseña y tendrás que pedir otro enlace." : "Tienes que elegir una contraseña nueva para seguir. Si sales, vuelves a entrar con la clave inicial."}
+      <button type="button" class="primary wide" id="pwSigo">Seguir aquí</button><button type="button" class="ghost wide" id="pwSalgo">Salir de todos modos</button></div>`;
+    on("pwSigo", () => { $("#pwErr").innerHTML = ""; $("#pwGo").hidden = false; $("#pwNew").focus(); });
+    on("pwSalgo", async () => { $("#pwSalgo").disabled = true; const motivo = await Sala.cerrarSesion({ forzar: true }); if (motivo) { show(motivo); $("#pwGo").hidden = false; } });
+    $("#pwErr").scrollIntoView({ block: "nearest" });
+  }
+  $("#pwForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const clave = $("#pwNew").value;
+    await conCorreo;
+    if (clave.length < 8) return show("Usa al menos 8 caracteres.");
+    if (clave.toLowerCase() === email.split("@")[0] || clave.toLowerCase() === email) return show("Elige una contraseña distinta a tu usuario.");
+    const b = $("#pwGo"); b.disabled = true; b.textContent = "Guardando…"; $("#pwErr").innerHTML = "";
+    for (const c of document.querySelectorAll("#pwNew, #pwOld")) if (c.type === "text") c.nextElementSibling.click();   // el llavero solo reconoce campos de tipo contraseña
     try {
       if (!forced) {
         const { error } = await Sala.sb().auth.signInWithPassword({ email, password: $("#pwOld").value });
-        if (error) throw { msg: "La contraseña actual no es correcta." };
+        if (error) throw { msg: error.status >= 400 && error.status < 500 && error.status !== 429 ? "La contraseña actual no es correcta." : "" };
       }
-      const { error } = await Sala.sb().auth.updateUser({ password: nueva });
-      if (error) throw { msg: /different|same/i.test(error.message) ? "Elige una contraseña distinta a la anterior." : /weak/i.test(error.message) ? "Esa contraseña es muy débil. Prueba con una más larga." : "No se pudo guardar. Revisa tu conexión e inténtalo de nuevo." };
-      store().remove ? store().remove("forzarClave") : store().set("forzarClave", false);
-      Sala.notice("Tu contraseña quedó cambiada.", "info");
-      Sala.backHome();
-    } catch (e) { show(e?.msg || "No se pudo guardar. Revisa tu conexión e inténtalo de nuevo."); b.disabled = false; b.textContent = "Guardar contraseña"; }
-  });
+      const { error } = await Sala.sb().auth.updateUser({ password: clave });
+      if (error) throw { msg: nueva && (error.name === "AuthSessionMissingError" || [401, 403].includes(error.status)) ? "Este enlace ya venció. Sal y pide otro desde la pantalla de entrada."
+        : /different|same/i.test(error.message) ? "Elige una contraseña distinta a la anterior." : /weak/i.test(error.message) ? "Esa contraseña es muy débil. Prueba con una más larga." : "" };
+      store().set("forzarClave", false);
+      Sala.claveCreada?.();
+      home();
+      avisoInicio(`Listo. Entras con ${email} y tu contraseña nueva.`);
+    } catch (x) { show(x?.msg || "No se pudo guardar. Revisa tu conexión e inténtalo de nuevo."); b.disabled = false; b.textContent = guardar; }
+  };
 }
 /* =====================================================================
    MIDE TU AVANCE: punto de partida y día 30 con la misma prueba
@@ -2038,20 +2136,23 @@ async function medicionScreen() {
   try { d = await datosMedicion(); } catch { body(err("No pude cargar tu medición (¿sin conexión?).")); return; }
   const p = d.partida && resumenMed(d.partida), f = d.final && resumenMed(d.final);
   const abre = d.partida ? new Date(abreFinal(d.partida.inicio)) : null;
+  const aMedias = d.testReciente ? null : testDeMedicion();
   const pasos = `<ol class="steps-list"><li><b>Test de nivel</b> · unos 15 minutos.${d.testReciente ? ` Ya tienes uno del ${fechaCorta(d.testReciente.fin)}: lo usamos.` : ""}</li><li><b>Llamada con la reclutadora</b> · 5 preguntas, siempre las mismas. Al final ves tu evaluación.</li></ol>`;
   if (!p) {
     body(`<p>Antes de empezar a practicar, mide de dónde partes. Al cierre de tu pase (en sus últimos días) repites exactamente la misma prueba y ves cuánto avanzaste, con números.</p>
       ${pasos}
-      <p class="muted small">Habla como lo harías en una entrevista real. La medición vale por el primer intento: no se repite en el momento.</p>
-      <button class="primary wide" id="mGo">Medir mi punto de partida</button>`);
+      <p class="muted small">En el test, si no sabes una respuesta, toca «No lo sé». En la llamada, habla como lo harías en una entrevista real. La medición vale por el primer intento: no se repite en el momento.</p>
+      <button class="primary wide" id="mGo">${aMedias ? seguirTxt(aMedias) : "Medir mi punto de partida"}</button>`);
     on("mGo", () => empezarMedicion(d, null));
     return;
   }
   const listo = !f && Date.now() >= abre.getTime();
   body(`${tablaMed(p, f, d)}
     ${f ? `<p class="muted small">Partida del ${fechaCorta(d.partida.inicio)} · día 30 del ${fechaCorta(d.final.inicio)}. Misma llamada, mismas preguntas, mismo nivel (${esc(d.partida.tokens?.nivel_escena || "")}).</p>`
-      : listo ? `<div class="notice" data-kind="info"><b>Ya puedes medir tu avance.</b> Es la misma prueba de tu punto de partida.</div>${pasos}<button class="primary wide" id="mGo">Medir mi avance</button>`
-      : `<p class="muted">La segunda medición se abre el <b>${abre.toLocaleDateString("es", { day: "numeric", month: "long" })}</b>. Mientras tanto, practica: conversaciones, repaso y modo entrevista.</p>`}`);
+      : listo ? `<div class="notice" data-kind="info"><b>Ya puedes medir tu avance.</b> Es la misma prueba de tu punto de partida.</div>${pasos}<button class="primary wide" id="mGo">${aMedias ? seguirTxt(aMedias) : "Medir mi avance"}</button>`
+      : `<p class="muted">La segunda medición se abre el <b>${abre.toLocaleDateString("es", { day: "numeric", month: "long" })}</b>. Mientras tanto, practica: conversaciones, repaso y «Prepara tu entrevista».</p>`}
+    <button class="linklike" id="mNums">Ver mis números de la semana</button>`);
+  on("mNums", () => progress(medicionScreen));
   on("mGo", () => empezarMedicion(d, d.partida.tokens?.nivel_escena || null));
 }
 function tablaMed(p, f, d) {
@@ -2077,7 +2178,19 @@ function empezarMedicion(d, nivelFijo) {
   const llamada = (nivel) => Sala.startScene(MED_ESCENA(nivelFijo || nivel || Sala.level()));
   if (d.testReciente) { llamada(d.testReciente.nivel); return; }
   despuesTest = (nivel) => { despuesTest = null; llamada(nivel); };
-  testIntro();
+  screen("Mide tu avance", "Paso 1 de 2 · test de nivel", home);
+  startTest(false, testDeMedicion());
+}
+// Un test a medias sirve para la medición si incluye la comprensión («Solo la parte oral» no)
+function testDeMedicion() { const g = testGuardado(); return g && !g.onlyOral ? g : null; }
+// Para Hoy: qué medición hay y cuál toca. Solo cuentan las llamadas evaluadas (una abandonada no es una medición).
+// { partida, final: fecha ISO o null · abre: fecha en que se abre la final o null · toca: "partida", "final" o null }
+async function estadoMedicion() {
+  const { data, error } = await Sala.sb().from("sesiones").select("inicio").eq("escena", MED_TITULO).not("evaluacion", "is", null).order("inicio", { ascending: true });
+  if (error) throw error;
+  const partida = data[0]?.inicio || null, abre = partida ? new Date(abreFinal(partida)) : null;
+  const final = partida ? data.filter((s) => Date.parse(s.inicio) >= +abre).pop()?.inicio || null : null;
+  return { partida, final, abre, toca: !partida ? "partida" : !final && Date.now() >= +abre ? "final" : null };
 }
 /* ---------- Entiende al reclutador: la misma pregunta en 5 niveles (17-nov) ----------
    Audio grabado una vez con ElevenLabs (herramientas/generar_niveles.py): no gasta voz por usuario.
@@ -2100,22 +2213,33 @@ async function nivelesHome() {
   body(`
     <p>Las 12 preguntas que más salen en una entrevista, dichas como las diría un reclutador real. Cada una tiene 5 niveles: lenta, normal, rápida, con otro acento y en videollamada con ruido. Sube mientras la entiendas.</p>
     ${hechas ? `<p class="muted small">Llevas ${hechas} de ${NV.items.length}. Toca una para mejorar tu nivel.</p>` : ""}
-    <div class="tiles one">${NV.items.map((it, i) => `<button class="tile nv-item" data-i="${i}"><span class="nv-num" aria-hidden="true">${s[it.id] ? `${s[it.id]}/5` : i + 1}</span><span><b>${esc(it.guia)}</b><small>${s[it.id] ? `Llegaste al nivel ${s[it.id]}: ${esc(nvNombre(it, s[it.id]).toLowerCase())}` : "Sin empezar"} · acento de ${esc(it.acento)}</small></span></button>`).join("")}</div>`);
+    <div class="tiles one">${NV.items.map((it, i) => `<button class="tile nv-item" data-i="${i}"><span class="nv-num" aria-hidden="true">${s[it.id] ? `${s[it.id]}/5` : i + 1}</span><span><b>${s[it.id] ? esc(it.guia) : `Pregunta ${i + 1}`}</b><small>${s[it.id] ? `Llegaste al nivel ${s[it.id]}: ${esc(nvNombre(it, s[it.id]).toLowerCase())} · ` : ""}acento de ${esc(it.acento)}</small></span></button>`).join("")}</div>`);
   for (const b of document.querySelectorAll(".nv-item")) b.onclick = () => nivelesPregunta(Number(b.dataset.i), 1, false);
 }
-function nivelesPregunta(i, n, ayuda) {
-  const it = NV.items[i];
+// La primera vez la app comprueba que entendiste: hay que elegir qué preguntó entre tres opciones en español
+const NV_PARECIDAS = { this_job: "work_here", work_here: "this_job" };   // no van juntas: se confunden aun entendiéndolas
+const alAzar = (a) => a.map((x) => [Math.random(), x]).sort((x, y) => x[0] - y[0]).map((x) => x[1]);
+function nivelesPregunta(i, n, ayuda, acerto = false) {
+  const it = NV.items[i], comprobar = !ayuda && !nvLogros()[it.id];
+  const otras = comprobar ? alAzar(NV.items.filter((x) => x !== it && x.id !== NV_PARECIDAS[it.id])).slice(0, 2) : [];
   screen("Entiende al reclutador", `Pregunta ${i + 1} de ${NV.items.length} · nivel ${n} de 5`, nivelesHome, "‹ Preguntas");
   body(`
     <div class="nv-escalera" aria-label="Nivel ${n} de 5">${[1, 2, 3, 4, 5].map((k) => `<span class="${k < n ? "ok" : k === n ? "on" : ""}">${k}</span>`).join("")}</div>
     <p class="rc-meta">Nivel ${n} · ${esc(nvNombre(it, n))}</p>
     <button class="primary wide" id="nvPlay">${IC.play}Escuchar otra vez</button>
-    <p>¿Entendiste qué te preguntó?</p>
+    ${acerto ? `<p class="ok" role="status">✓ Correcto, eso te preguntó. Ahora a velocidad normal.</p>` : ""}
+    ${comprobar ? `<p>¿Qué te preguntó?</p>
+    <div class="opts">${alAzar([it, ...otras]).map((x) => `<button class="opt" data-q="${esc(x.id)}">${esc(x.es)}</button>`).join("")}<button class="opt idk" id="nvNo">No la entendí · ver el texto</button></div>`
+    : `<p>¿Entendiste qué te preguntó?</p>
     <button class="ghost wide" id="nvSi">Sí, la entendí${n < 5 ? " · subir al nivel " + (n + 1) : ""}</button>
-    <button class="ghost wide" id="nvNo">No la entendí · ver el texto</button>
+    <button class="ghost wide" id="nvNo">No la entendí · ver el texto</button>`}
     ${ayuda ? `<p class="muted small">Ya viste el texto: este intento es práctica y no cambia tu nivel.</p>` : ""}`);
   const play = () => sayEN(it.en, { rate: "0%", url: nvUrl(it, n) });
   on("nvPlay", play); play();
+  for (const b of document.querySelectorAll("[data-q]")) b.onclick = () => {
+    if (b.dataset.q !== it.id) { nivelesFinal(i, 0, false); return; }
+    nvGuardar(it.id, n); nivelesPregunta(i, n + 1, false, true);
+  };
   on("nvSi", () => { if (!ayuda) nvGuardar(it.id, n); if (n < 5) nivelesPregunta(i, n + 1, ayuda); else nivelesFinal(i, 5, ayuda); });
   on("nvNo", () => nivelesFinal(i, n - 1, ayuda));
 }
@@ -2123,7 +2247,7 @@ function nivelesFinal(i, logrado, ayuda) {
   const it = NV.items[i], sig = i + 1 < NV.items.length ? i + 1 : null;
   screen("Entiende al reclutador", `Pregunta ${i + 1} de ${NV.items.length}`, nivelesHome, "‹ Preguntas");
   const msg = logrado === 5 ? "¡Nivel 5! La entiendes hasta en una videollamada con ruido."
-    : logrado ? `Llegaste al nivel ${logrado}: ${nvNombre(it, logrado).toLowerCase()}.` : "Esta todavía no. Escúchala con el texto delante y vuelve a intentarlo.";
+    : logrado ? `Llegaste al nivel ${logrado}: ${nvNombre(it, logrado).toLowerCase()}.` : "Esta todavía no. Esto fue lo que te preguntó: escúchala con el texto delante.";
   body(`
     <p><b>${ayuda ? "Práctica con el texto." : esc(msg)}</b></p>
     <div class="nv-texto"><p lang="en"><b>${esc(it.en)}</b></p><p class="muted">${esc(it.es)}</p></div>
@@ -2140,21 +2264,23 @@ function reopen(from, practiced) {
   if (from?.kind === "prep" && window.Prep) { leave(); Prep.afterSim(); return; }
   if (from?.kind === "medicion") { medicionScreen(); return; }
   if (from?.kind !== "lesson") { home(); return; }
-  openLesson(from.id, 6).then(() => { if (practiced && LS?.row?.id === from.id) saveProgress({ paso: 6, conversada: true }); });
+  openLesson(from.id, 6, practiced);
 }
-document.addEventListener("DOMContentLoaded", () => {
+// Puede cargarse después de la página (la prueba lo carga al final): entonces se conecta de una vez
+const conectar = () => {
   on("studyBack", () => { if (onBack) { const f = onBack; f(); } else home(); });
   on("testBtn", () => { despuesTest = null; testIntro(); });
   on("videoBtn", () => videoHome());
   on("nivelesBtn", nivelesHome);
-  on("progressBtn", progress);
+  on("progressBtn", () => progress());
   on("medirBtn", medicionScreen);
   on("tutBtn", tutorialsScreen);
-  on("reminderBtn", reminderScreen);
+  on("reminderBtn", () => reminderScreen());
   on("newSceneBtn", sceneHome);
   on("goalsBtn", goalsScreen);
   on("passBtn", () => passwordScreen(false));
-});
+};
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", conectar); else conectar();
 // Abrir una lección desde una notificación (app ya abierta → mensaje del SW; app cerrada → ?leccion=id)
 navigator.serviceWorker?.addEventListener("message", (e) => {
   if (!e.data?.abrirLeccion) return;
@@ -2162,5 +2288,5 @@ navigator.serviceWorker?.addEventListener("message", (e) => {
   if (!document.getElementById("talk").hidden) { Sala.notice("Tu lección está lista. Ábrela en «Aprender con un video» cuando termines esta práctica.", "info"); return; }
   openLesson(e.data.abrirLeccion);
 });
-window.Estudio = { password: passwordScreen, open: openLesson, goals: goalsScreen, syncPerfil, guardarNivel, goalsSummary, reopen, test: testIntro, video: videoHome, progress, scene: sceneHome, borrarEscena: deleteScene, renombrarEscena: renameScene,_parsePasted: parsePasted, _eap: eap, _update: updatePost, _prior: prior, _levelOf: levelOf, _screen: screen, _body: body, _on: on, _err: err, _recognize: recognize, _say: sayEN, _scores: scoresHTML, _words: wordsHTML, _sonidos: sonidosHTML, _parseSeg: parseSeg, _sonidoLinea: sonidoLinea, _pronResumen: pronResumen };
+window.Estudio = { password: passwordScreen, open: openLesson, goals: goalsScreen, syncPerfil, guardarNivel, goalsSummary, reopen, test: () => { despuesTest = null; testIntro(); }, video: videoHome, progress, scene: sceneHome, borrarEscena: deleteScene, renombrarEscena: renameScene, MED_TITULO, medicion: medicionScreen, estadoMedicion, puedeRecordar, activarRecordatorio, _parsePasted: parsePasted, _eap: eap, _update: updatePost, _prior: prior, _levelOf: levelOf, _screen: screen, _body: body, _on: on, _err: err, _recognize: recognize, _say: sayEN, _scores: scoresHTML, _words: wordsHTML, _sonidos: sonidosHTML, _parseSeg: parseSeg, _sonidoLinea: sonidoLinea, _pronResumen: pronResumen };
 })();

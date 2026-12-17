@@ -1,6 +1,6 @@
 /* Repaso del cuaderno con recuperación activa:
    1) ves lo que dijiste mal y el contexto, 2) lo dices bien en voz alta (o lo escribes),
-   3) la app compara, te muestra y te lee la forma correcta, 4) calificas y FSRS agenda el próximo repaso. */
+   3) la app compara, te muestra y te lee la forma correcta, 4) ella misma califica y FSRS agenda el próximo repaso (se puede cambiar). */
 (() => {
 "use strict";
 const $ = (s) => document.querySelector(s);
@@ -18,6 +18,8 @@ let toma = null, tomaAudio = null;
 function pararToma() { try { tomaAudio?.pause(); } catch {} tomaAudio = null; }
 function soltarToma() { pararToma(); if (toma) { try { URL.revokeObjectURL(toma); } catch {} toma = null; } }
 const yoBtn = () => (toma ? `<button class="replay" id="rcYo" aria-label="Escuchar cómo lo dijiste">${IC.play}Cómo lo dijiste</button>` : "");   // pronunciación por sonido del último intento hablado y su recuadro
+let porVoz = false;   // el último intento fue hablado: solo entonces «dila bien» vuelve a abrir el micrófono
+let desdeFuera = false, ofrece = false;   // se abrió desde una lección o un cierre; se ofrece el recordatorio al terminar
 let distinta = false;   // lo dicho no se parece a la frase de la tarjeta
 let repite = null;   // si el intento volvió a decir el error que corrige la tarjeta: { falto, repitio }
 
@@ -32,7 +34,12 @@ function fmtWhen(d) {
   const months = Math.round(days / 30);
   return `${months} ${months === 1 ? "mes" : "meses"}`;
 }
-const enCuanto = (d) => (new Date(d) <= Date.now() ? "ahora" : `en ${fmtWhen(d)}`);
+// Cuándo vuelve, en días de calendario: «mañana», «en 3 días»
+function cuando(d) {
+  const x = new Date(d), hoy = new Date(); x.setHours(0, 0, 0, 0); hoy.setHours(0, 0, 0, 0);
+  const n = Math.round((x - hoy) / 864e5);
+  return n < 1 ? "hoy" : n === 1 ? "mañana" : n < 31 ? `en ${n} días` : `en ${fmtWhen(d)}`;
+}
 
 // Similitud por palabras en orden (distancia de edición sobre palabras), 0..1
 // El reconocimiento escribe «10», «3rd» o «US» aunque la tarjeta diga «ten», «3» o «U.S.»: no es un error de quien habla.
@@ -56,7 +63,7 @@ function partes(raw) {
 }
 function tokens(s) {
   const out = [];
-  const txt = s.replace(/[‘’]/g, "'").toLowerCase().replace(/per cent/g, "percent");
+  const txt = s.replace(/[‘’]/g, "'").toLowerCase().replace(/\bper cent\b/g, "percent");
   for (const m of txt.matchAll(/\$?(?:[a-z](?:\.[a-z])+\.?|[a-z0-9',]*[a-z0-9]'?[a-z]*)%?/g)) {
     let raw = m[0].replace(/\./g, "");
     const dolar = raw.startsWith("$"), pct = raw.endsWith("%");
@@ -136,10 +143,27 @@ function errorRepetido(said, c) {
 function suggest(s) { return s == null ? 0 : s >= 0.95 ? 4 : s >= 0.8 ? 3 : s >= 0.6 ? 2 : 1; }
 
 function open() {
-  queue = Datos.due();
-  done = 0;
+  const atras = $("#reviewBack");
+  desdeFuera = /Lección/.test(atras.textContent);   // app.js pone ese rótulo cuando al salir se vuelve a donde estabas
+  if (!desdeFuera) { atras.textContent = "‹ Volver"; atras.setAttribute("aria-label", "Volver"); }
   Sala.show("review");
-  next();
+  empezar();
+}
+function empezar() { queue = Datos.due(); done = 0; ofrece = false; next(); }
+// «Volver a Hoy» lleva a Hoy aunque el repaso se haya abierto desde otra pestaña: ahí están tu racha y lo que sigue
+function salir() {
+  stopRec(); Sala.stopAudio(); Sala.soltarMic?.();
+  Sala.backHome();
+  if (!desdeFuera) document.querySelector('.tabbar [data-tab="hoy"]').click();
+}
+// Recordatorio al terminar: se ofrece dos veces como máximo, y nunca a quien ya lo tiene o bloqueó los avisos
+function ofrecerAviso() {
+  if (!ofrece) {
+    const veces = Sala.store.get("recSinTocar", 0);
+    if (!done || veces >= 2 || !window.Estudio?.puedeRecordar?.()) return "";
+    ofrece = true; Sala.store.set("recSinTocar", veces + 1);
+  }
+  return `<button class="ghost wide" id="rcAviso">Avísame los días que no practique</button><p class="small" id="rcAvisoMsg" role="status"></p>`;
 }
 
 function next() {
@@ -167,22 +191,22 @@ function render() {
   const box = $("#reviewCard");
   if (!current) {
     const all = Datos.all();
-    // Las frases nuevas que pasan del cupo diario no están listas hoy: entran a la medianoche (antes decía «en 1 min»)
-    const dueIds = new Set(Datos.due().map((c) => c.id)), ahora = new Date();
-    const manana = new Date(ahora); manana.setHours(24, 0, 0, 0);
-    const nextDue = all.map((c) => (new Date(c.due) > ahora ? new Date(c.due) : dueIds.has(c.id) ? ahora : manana)).sort((a, b) => a - b)[0];
-    const soon = nextDue && nextDue - Date.now() < 3600_000;   // las de «Otra vez» vuelven en minutos
-    const due = dueIds.size;
-    const titulo = done ? (soon ? "Listo por ahora" : "Listo por hoy") : "No tienes frases pendientes";
-    const detalle = !all.length ? "Cada corrección de tus conversaciones se guarda aquí para repasarla."
-      : due ? `${due === 1 ? "Tienes 1 frase lista" : `Tienes ${due} frases listas`} para repasar otra vez.`
-      : `Tu próximo repaso es en ${fmtWhen(nextDue)}.`;
+    const listas = Datos.due().length;
+    // Las frases nuevas que pasan del cupo diario entran mañana
+    const vuelve = all.filter((c) => !Datos.toca(c)).map((c) => new Date(c.due)).sort((a, b) => a - b)[0];
+    const sigue = all.filter((c) => Datos.toca(c)).length > listas ? "mañana" : vuelve ? cuando(vuelve) : "";
+    const titulo = !all.length ? "Tu cuaderno se llena conversando" : done ? "Listo por hoy" : "No tienes frases pendientes";
+    const detalle = !all.length ? "Lo que digas mal en una conversación o en el simulacro queda aquí, corregido, para repasarlo."
+      : listas ? `${listas === 1 ? "Tienes 1 frase lista" : `Tienes ${listas} frases listas`} para repasar otra vez.`
+      : sigue ? `Tu próximo repaso es ${sigue}.` : "";
+    const conPase = document.body.classList.contains("con-pase");
     box.innerHTML = `<div class="donecard">
       ${done ? `<span class="donemark" aria-hidden="true">✓</span>` : ""}
       <h2>${titulo}</h2>
-      <p class="muted">${detalle}</p>
-      ${due ? `<button class="primary wide" id="rcAgain">Repasar ${due === 1 ? "esa frase" : `esas ${due} frases`}</button>` : ""}
-      <button class="ghost wide" id="rcHome">Volver a Hoy</button>
+      <p class="muted" role="status">${detalle}</p>
+      ${!all.length ? `<button class="primary wide" id="rcConversar">Empezar una conversación</button>${conPase ? `<button class="ghost wide" id="rcPrep">Preparar mi entrevista</button>` : ""}`
+      : `${listas ? `<button class="primary wide" id="rcAgain">Repasar ${listas === 1 ? "esa frase" : `esas ${listas} frases`}</button>` : ""}
+      <button class="${listas ? "ghost" : "primary"} wide" id="rcHome">${desdeFuera ? "Volver" : "Volver a Hoy"}</button>${ofrecerAviso()}`}
     </div>`;
     wire();
     renderList();
@@ -191,7 +215,7 @@ function render() {
   const c = current;
   const elegida = c.origen === "manual";   // frase que la persona eligió del texto de un video
   let h = `<div class="rc-meta">${elegida ? `<span class="chip-elegida">Frase elegida</span>` : ""}${esc(c.escena || "Conversación")}${c.reps ? ` · repasada ${c.reps} ${c.reps === 1 ? "vez" : "veces"}` : " · nueva"}</div>`;
-  if (c.contexto) h += `<div class="rc-ctx"><b>El personaje dijo</b><span>${esc(c.contexto)}</span>${phase === "listening" ? "" : oirBtns(c.contexto)}</div>`;
+  if (c.contexto) h += `<div class="rc-ctx"><b>El personaje dijo</b><span>${esc(c.contexto)}</span>${phase === "listening" || phase === "answer" ? "" : oirBtns(c.contexto)}</div>`;
   const natural = c.origen === "natural";   // la frase estaba bien: se muestra sin tachar y se practica la versión natural
   if (c.dijiste) h += `<div class="rc-ctx"><b>${natural ? "Tu frase estaba bien" : "Tú dijiste"}</b><span class="${natural ? "" : "del"}">${esc(c.dijiste)}</span></div>`;
   if (phase === "ask" && elegida) {
@@ -214,14 +238,16 @@ function render() {
       <form id="rcType" class="row2"><input id="rcTypeBox" placeholder="…o escríbelo" autocomplete="off" aria-label="Escribir la respuesta"><button class="ghost">OK</button></form>`;
   } else if (phase === "listening") {
     h += `<p class="rc-q listening">Te escucho…</p><div class="live">${esc(heard)}</div>
-      <div class="rc-actions"><button class="ghost" id="rcStop">Listo</button></div>`;
+      <div class="rc-actions"><button class="primary big" id="rcStop">Listo</button></div>`;
   } else if (phase === "ok") {
+    Sala.anuncia(sonidos ? "Bien dicha. Solo pule ese sonido." : "Bien dicho.");
     h += `<div class="rc-ctx"><b>Ahora dijiste</b><span>${esc(heard)}</span> <em class="sim">${palabrasDichas()}</em>${sonidos && toma ? `<div class="char-acts">${yoBtn()}<button class="replay" data-oir="${esc(c.correcta)}" data-rate="0%">${IC.play}Cómo se dice</button><button class="replay" data-oir="${esc(c.correcta)}" data-rate="-30%">${IC.play}En lento</button></div>` : ""}</div>
-      ${sonidos ? `${sonidos}<p class="rc-q" role="status">Bien dicha. Solo pule ese sonido.</p><div class="rc-actions"><button class="primary big" id="rcNext">Siguiente</button></div>` : `<p class="rc-q" role="status">Bien dicho. Sigue la próxima frase…</p>`}`;
+      ${sonidos ? `${sonidos}<p class="rc-q">Bien dicha. Solo pule ese sonido.</p><div class="rc-actions"><button class="primary big" id="rcNext">Siguiente</button></div>` : `<p class="rc-q">Bien dicho. Sigue la próxima frase…</p>`}`;
   } else if (phase === "parcial") {
+    Sala.anuncia(`Bien el comienzo. Te faltó: ${faltante}`);
     h += `<div class="rc-ctx"><b>Ahora dijiste</b><span>${esc(heard)}</span> <em class="sim">${palabrasDichas()}</em>${toma ? `<div class="char-acts">${yoBtn()}</div>` : ""}</div>
       <div class="proof"><div class="row"><b>Te faltó</b><span class="ins">${esc(faltante)}</span></div></div>${sonidos}
-      <p class="rc-q" role="status">Bien el comienzo. Ahora dila completa.</p>
+      <p class="rc-q">Bien el comienzo. Ahora dila completa.</p>
       ${voiceMsg ? `<div class="notice" role="alert">${esc(voiceMsg)}</div>` : ""}
       <div class="rc-actions">
         <button class="primary big" id="rcSpeak">${IC.mic}Decirla completa</button>
@@ -231,19 +257,28 @@ function render() {
   } else {
     const s = repite ? 1 : suggest(sim);   // repetir el error no es «Bien», aunque casi todas las palabras coincidan
     h += heard ? `<div class="rc-ctx"><b>Ahora dijiste</b><span>${esc(heard)}</span>${sim != null ? ` <em class="sim">${palabrasDichas()}</em>` : ""}${toma ? `<div class="char-acts">${yoBtn()}</div>` : ""}</div>${sonidos}` : "";
-    if (distinta) h += `<div class="notice" role="status"><b>Eso no se parece a la frase de esta tarjeta.</b> Escúchala abajo y toca «Otra vez» para decirla.</div>`;
+    if (distinta) h += `<div class="notice" role="status"><b>Eso no se parece a la frase de esta tarjeta.</b> Escúchala abajo e inténtalo de nuevo.</div>`;
     if (repite) h += `<div class="notice" data-kind="warn" role="status"><b>Se repitió el error.</b> ${[
       repite.repitio.length ? `Volviste a decir «${esc(repite.repitio.join(" "))}».` : "",
       repite.falto.length ? `Faltó «${esc(repite.falto.join(" "))}».` : "",
     ].filter(Boolean).join(" ")}</div>`;
+    if (!repite && !distinta) Sala.anuncia(`${heard && s > 1 ? "Bien. " : ""}Correcto: ${c.correcta}`);
     h += `<div class="proof"><div class="row"><b>${natural ? "Nativo" : "Correcto"}</b><span class="${natural ? "alt" : "ins"}">${esc(c.correcta)}</span></div>${oirBtns(c.correcta)}`;
     if (c.nativo) h += `<div class="row"><b>Nativo</b><span class="alt">${esc(c.nativo)}</span></div>${oirBtns(c.nativo)}`;
     if (c.tip) h += `<div class="tip">${esc(c.tip)}</div>`;
-    h += `<button class="replay" id="rcListen">${IC.play}Escuchar</button></div>`;
+    h += `</div>`;
     const prev = Datos.preview(c);
-    h += `<p class="rc-q small">¿Qué tan bien te salió?</p><p class="muted small" style="margin-top:-8px">Elige cómo te salió; el tiempo indica cuándo vuelve esta frase.</p><div class="rates">` +
-      [1, 2, 3, 4].map((r) => `<button class="rate ${r === s ? "sug" : ""}" data-r="${r}"><span>${RATING[r]}</span><small>${fmtWhen(prev[r])}</small></button>`).join("") +
-      `</div><button class="linklike" id="rcArchive">Ya no la necesito: quitar del cuaderno</button>`;
+    // Ya falló en esta vuelta: su próxima fecha quedó puesta y acertar enseguida no la cambia
+    const ya = repetida === c.id, sigue = ya && s !== 1, vuelve = ya && cuando((Datos.all().find((x) => x.id === c.id) || c).due);
+    // Una sola acción: la app ya sabe si la frase salió bien. Quien no esté de acuerdo abre «Cambiar cuándo vuelve»
+    h += `<div class="rc-actions rc-una">${s === 0 ? `<button class="primary" id="rcBien">No la sabía: practicarla</button>${sigue ? `<button class="ghost" id="rcSeguir">Siguiente · vuelve ${vuelve}</button>` : `<button class="ghost" data-califica="3">La sabía</button>`}`
+      : s === 1 ? `<button class="primary wide" id="rcBien">${porVoz ? `${IC.mic}Decirla bien ahora` : "Escribirla bien ahora"}</button>${ya ? `<button class="ghost wide" id="rcSeguir">Seguir con la próxima · vuelve ${vuelve}</button>` : ""}`
+      : sigue ? `<button class="primary wide" id="rcSeguir">Siguiente · vuelve ${vuelve}</button>`
+      : `<button class="primary wide" data-califica="${s}">Siguiente · vuelve ${cuando(prev[s])}</button>`}</div>
+      <details class="prefs rc-cambiar"><summary>Cambiar cuándo vuelve</summary><div class="stack">
+        <div class="rates">${[1, 2, 3, 4].map((r) => `<button class="rate ${r === (ya ? 1 : s) ? "sug" : ""}" data-r="${r}"><span>${RATING[r]}</span><small>${fmtWhen(prev[r])}</small></button>`).join("")}</div>
+        ${s < 2 && !ya ? `<button class="linklike" id="rcSeguir">Seguir sin repetirla</button>` : ""}
+        <button class="linklike" id="rcArchive">Ya no la necesito: quitar del cuaderno</button></div></details>`;
   }
   box.innerHTML = h;
   wire();
@@ -252,13 +287,27 @@ function render() {
 
 function wire() {
   const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
-  on("rcAgain", open);
-  on("rcHome", () => Sala.backHome());
+  on("rcAgain", empezar);
+  on("rcHome", salir);
+  on("rcConversar", () => { Sala.backHome(); document.querySelector('.tabbar [data-tab="conversar"]').click(); });
+  on("rcPrep", () => { salir(); $("#prepBtn").click(); });
+  on("rcAviso", () => {
+    const b = $("#rcAviso"), msg = $("#rcAvisoMsg"); b.disabled = true;
+    Estudio.activarRecordatorio().then((r) => {   // pide el permiso dentro del toque
+      if (!r.ok) { b.disabled = false; msg.textContent = r.motivo; return; }
+      b.remove(); msg.textContent = `Listo: a ${r.cuando}, solo los días que no hayas practicado. Cámbialo o apágalo en Tú.`;
+    });
+  });
   on("rcSpeak", listen);
   on("rcNext", () => next());
   on("rcShow", () => reveal(""));
   on("rcStop", () => { if (rec) rec.parar(); else { stopRec(); phase = "ask"; render(); } });   // aún abría el micrófono: «Listo» cancela
-  on("rcListen", () => leerTarjeta(current));
+  on("rcBien", () => {
+    const escrita = !porVoz && !!heard;
+    otraVez();
+    if (porVoz) listen(); else if (escrita) $("#rcTypeBox").focus();   // quien escribió sigue escribiendo, sin micrófono
+  });
+  on("rcSeguir", () => { if (repetida !== current.id) calificar(1); else { done++; next(); } });
   for (const b of document.querySelectorAll("[data-oir]")) b.onclick = () => { pararToma(); Sala.stopAudio(); Sala.speakEN(b.dataset.oir, { rate: b.dataset.rate }).catch(() => {}); };
   on("rcYo", () => { if (!toma) return; Sala.stopAudio(); pararToma(); tomaAudio = new Audio(toma); tomaAudio.play().catch(() => {}); });
   on("rcArchive", () => { Datos.archive(current); next(); });
@@ -266,10 +315,11 @@ function wire() {
   if (f) f.onsubmit = (e) => { e.preventDefault(); const t = $("#rcTypeBox").value.trim(); if (t) reveal(t); };
   for (const b of document.querySelectorAll(".rate")) b.onclick = () => {
     const r = Number(b.dataset.r);
-    if (r === 1) return otraVez();
-    Datos.review(current, r, { dicho: heard || null, similitud: sim }); done++; next();
+    if (r === 1) otraVez(); else calificar(r);
   };
+  for (const b of document.querySelectorAll("[data-califica]")) b.onclick = () => calificar(Number(b.dataset.califica));
 }
+function calificar(r) { Datos.review(current, r, { dicho: heard || null, similitud: sim }); done++; next(); }
 // «Otra vez» vuelve a la misma frase para decirla de nuevo; repetirla varias veces seguidas cuenta como un solo fallo.
 function otraVez() {
   if (repetida !== current.id) Datos.review(current, 1, { dicho: heard || null, similitud: sim });
@@ -305,7 +355,11 @@ async function listen() {
     if (gen === listenGen) { phase = "ask"; heard = ""; voiceMsg = "No se pudo activar la voz. Revisa el permiso del micrófono o escribe tu respuesta."; render(); }
     return;
   }
-  if (gen !== listenGen) { oido.cancelar(); return; }
+  if (gen !== listenGen) {
+    oido.cancelar();
+    if ($("#review").hidden && $("#talk").hidden) Sala.soltarMic?.();   // saliste mientras se abría; en una conversación ese micrófono ya es suyo
+    return;
+  }
   rec = oido;
   listenTimer = setTimeout(() => oido.parar(), Math.max(15000, 6000 + nMeta * 700));   // tope por si no se detecta voz; las frases largas tienen más tiempo
   const t = await oido.promesa;
@@ -334,8 +388,8 @@ const leerTarjeta = (c) => c.origen === "manual" ? Sala.speakEN(c.correcta) : Sa
 function acierto() {
   const c = current, gen = listenGen;
   sonidos = window.Estudio?._sonidos?.(pron) || "";
-  // Si acaba de ver la respuesta por «Otra vez», acertar no demuestra que la recuerde tanto como para espaciarla mucho.
-  Datos.review(c, repetida === c.id || ayudada ? 3 : 4, { dicho: heard, similitud: sim });
+  // Si acaba de ver la respuesta por «Otra vez», acertar no demuestra que la recuerde: el fallo ya la dejó para mañana y ahí se queda.
+  if (repetida !== c.id) Datos.review(c, ayudada ? 3 : 4, { dicho: heard, similitud: sim });
   done++;
   phase = "ok";
   render();
@@ -344,6 +398,7 @@ function acierto() {
 }
 
 function reveal(said, hablado = false) {
+  porVoz = hablado;
   listenGen++;   // una escucha que aún estaba cargando no debe abrir el micrófono después
   heard = said;
   if (!hablado) { pron = []; soltarToma(); }   // escrito o «Mostrar respuesta»: ni sonidos que evaluar ni grabación de antes
@@ -359,6 +414,7 @@ function reveal(said, hablado = false) {
   distinta = !!said && !parecida;
   phase = "answer";
   render();
+  $("#reviewCard .rc-una").scrollIntoView({ block: "nearest" });
   leerTarjeta(current).catch(() => {});
 }
 
@@ -369,20 +425,18 @@ function renderList() {
   if (!nEl) filtro = "todas";
   const all = filtro === "elegidas" ? todas.filter((c) => c.origen === "manual") : todas;
   const listas = new Set(Datos.due().map((c) => c.id));
+  det.hidden = !todas.length;
   det.querySelector("summary").textContent = `Ver todo el cuaderno (${todas.length})`;
   det.querySelector(".list").innerHTML = (nEl ? `<div class="chips" role="group" aria-label="Filtrar el cuaderno">
       <button class="chip ${filtro === "todas" ? "on" : ""}" data-filtro="todas" aria-pressed="${filtro === "todas"}">Todas (${todas.length})</button>
       <button class="chip ${filtro === "elegidas" ? "on" : ""}" data-filtro="elegidas" aria-pressed="${filtro === "elegidas"}">Elegidas por ti (${nEl})</button></div>` : "") + all.map((c) => `
     <div class="li"><span class="ins">${c.origen === "manual" ? `<span class="chip-elegida">Frase elegida</span>` : ""}${esc(c.correcta)}</span>
     ${c.dijiste ? `<span class="${c.origen === "natural" ? "" : "del "}small">${esc(c.dijiste)}</span>` : ""}
-    <span class="meta">${c.escena ? `${esc(c.escena)} · ` : ""}${new Date(c.due) <= Date.now() ? (listas.has(c.id) ? "lista para repasar" : "nueva: entra mañana") : `próximo repaso ${enCuanto(c.due)}`}</span></div>`).join("") || `<p class="muted">Vacío.</p>`;
+    <span class="meta">${c.escena ? `${esc(c.escena)} · ` : ""}${Datos.toca(c) ? (listas.has(c.id) ? "lista para repasar" : "nueva: entra mañana") : `próximo repaso ${cuando(c.due)}`}</span></div>`).join("");
   for (const b of det.querySelectorAll("[data-filtro]")) b.onclick = () => { filtro = b.dataset.filtro; renderList(); };
 }
 let filtro = "todas";
 
-document.addEventListener("DOMContentLoaded", () => {
-  const back = $("#reviewBack");
-  if (back) back.onclick = () => { stopRec(); Sala.stopAudio(); Sala.backHome(); };
-});
+$("#reviewBack").onclick = () => { stopRec(); Sala.stopAudio(); Sala.soltarMic?.(); Sala.backHome(); };
 window.Repaso = { open, _wordSim: wordSim, _faltaFinal: faltaFinal, _errorRepetido: errorRepetido };
 })();

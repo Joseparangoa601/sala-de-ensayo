@@ -1,0 +1,6 @@
+Anton (anton.woff2: subconjunto latino de Anton-Regular.ttf, versión 2.116)
+
+Copyright 2020 The Anton Project Authors (https://github.com/googlefonts/AntonFont.git)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is available with a FAQ at: https://scripts.sil.org/OFL
